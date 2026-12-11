@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test-and-package:
     runs-on: windows-latest
@@ -22,6 +25,27 @@ jobs:
         run: ./tests/UI.Worker.Tests.ps1
       - name: Build versioned ZIP and checksums
         run: ./Build-Release.ps1
+      - name: Smoke-test packaged release archive
+        run: |
+          $zip = @(Get-ChildItem -Path dist -Filter 'FixAudio-*.zip' -File)
+          if ($zip.Count -ne 1) { throw "Expected 1 release ZIP, found $($zip.Count)" }
+          $shaLine = (Get-Content -LiteralPath ($zip[0].FullName + '.sha256') -Raw).Trim()
+          $expectedHash = ($shaLine -split '\s+')[0]
+          $actualHash = (Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash
+          if ($actualHash -ine $expectedHash) { throw "Archive SHA-256 mismatch: expected $expectedHash, got $actualHash" }
+          $unpack = Join-Path $env:TEMP ('FixAudio-ci-smoke-' + [guid]::NewGuid().ToString('N'))
+          try {
+            Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $unpack -Force
+            $manifest = Get-Content -LiteralPath (Join-Path $unpack 'FixAudio\release-manifest.json') -Raw | ConvertFrom-Json
+            foreach ($prop in $manifest.Files.PSObject.Properties) {
+              $file = Join-Path (Join-Path $unpack 'FixAudio') ($prop.Name.Replace('/', '\'))
+              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $prop.Value) { throw "Unpacked checksum mismatch: $($prop.Name)" }
+            }
+            & (Join-Path $unpack 'FixAudio\tests\Regression.Tests.ps1')
+          }
+          finally {
+            if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force }
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: FixAudio-Windows

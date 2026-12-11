@@ -144,6 +144,31 @@ function Initialize-SetupAudioModule {
     Import-Module AudioDeviceCmdlets -RequiredVersion $AudioModuleVersion -ErrorAction Stop
 }
 
+function Test-FixAudioRepairRunning {
+    param([string]$UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    $mutex = $null
+    try {
+        $mutex = [Threading.Mutex]::OpenExisting("Local\FixAudio-$UserSid")
+        $acquired = $false
+        try { $acquired = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if ($acquired) {
+            $mutex.ReleaseMutex()
+            return $false
+        }
+        return $true
+    }
+    catch [Threading.WaitHandleCannotBeOpenedException] {
+        return $false
+    }
+    catch [UnauthorizedAccessException] {
+        return $true
+    }
+    finally {
+        if ($mutex) { $mutex.Dispose() }
+    }
+}
+
 function Publish-FixAudio {
     param([Parameter(Mandatory)][string]$Destination, $Settings)
     $Destination = [IO.Path]::GetFullPath($Destination)
@@ -157,6 +182,9 @@ function Publish-FixAudio {
     Test-Settings $Settings
     $oldTask = Get-FixAudioTask
     $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (Test-FixAudioRepairRunning -UserSid $userSid) {
+        throw 'FixAudio is running. Wait for it to finish, then update again.'
+    }
     if ($oldTask) {
         if ((Get-TaskScriptPath $oldTask) -ine $Destination) { throw 'Update must use the existing scheduled task path.' }
         if ($oldTask.State -eq 'Running') { throw 'FixAudio is running. Wait for it to finish, then update again.' }
@@ -172,7 +200,10 @@ function Publish-FixAudio {
     $id = [guid]::NewGuid().ToString('N')
     $hadScript = Test-Path -LiteralPath $Destination
     $hadConfig = Test-Path -LiteralPath $configPath
-    $backupDir = Save-InstallationSnapshot -Destination $Destination -TaskXml $oldTaskXml
+    $backupDir = $null
+    if ($hadScript -or $hadConfig -or $oldTaskXml) {
+        $backupDir = Save-InstallationSnapshot -Destination $Destination -TaskXml $oldTaskXml
+    }
 
     $stage = Join-Path $installDir ('.FixAudio-' + $id + '.tmp')
     $configStage = Join-Path $installDir ('.FixAudio-config-' + $id + '.tmp')
@@ -231,8 +262,9 @@ function Publish-FixAudio {
             }
             catch { $rollbackErrors += $_.Exception.Message }
         }
-        if ($rollbackErrors.Count) { throw "$failure Rollback needs attention: $($rollbackErrors -join '; '). Backup: $backupDir" }
-        throw "$failure Previous installation restored. Backup: $backupDir"
+        $backupNote = if ($backupDir) { " Backup: $backupDir" } else { '' }
+        if ($rollbackErrors.Count) { throw "$failure Rollback needs attention: $($rollbackErrors -join '; ').$backupNote" }
+        throw "$failure Previous installation restored.$backupNote"
     }
     finally {
         foreach ($tempFile in @($stage, $configStage)) {

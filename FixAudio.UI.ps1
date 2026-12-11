@@ -77,7 +77,7 @@ function Set-UiSnapshot {
     }
     $script:ui.LastRun.Text = "Last scheduled run: $($Snapshot.LastTaskRun)   |   Result: $($Snapshot.LastTaskResult)"
     if ($Snapshot.LastRepair) {
-        $when = [DateTime]::Parse($Snapshot.LastRepair.CompletedUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+        $when = try { [DateTime]::Parse($Snapshot.LastRepair.CompletedUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { [string]$Snapshot.LastRepair.CompletedUtc }
         $outcome = if ($Snapshot.LastRepair.ExitCode -eq 0) { 'Device checks passed' } else { 'Failed checks - see History & logs' }
         $script:ui.LastRun.Text = "Last repair: $when   |   $outcome"
     }
@@ -93,9 +93,43 @@ function Set-UiSnapshot {
     $script:ui.NextRefresh = [DateTime]::UtcNow.AddSeconds(30)
 }
 
+function Stop-UiWorkerProcess {
+    param($Process)
+    if (-not $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            $Process.Kill()
+            $Process.WaitForExit(2000) | Out-Null
+        }
+    }
+    catch {}
+}
+
+function Clear-UiJobDirectory {
+    param([string]$Directory)
+    if (-not $Directory) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $Directory -ErrorAction SilentlyContinue)) { return }
+        foreach ($file in @('request.json', 'result.json', 'result.json.tmp', 'worker.log')) {
+            $path = Join-Path $Directory $file
+            if (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        }
+        Remove-Item -LiteralPath $Directory -ErrorAction SilentlyContinue
+    }
+    catch {}
+}
+
+function Test-UiSnapshotReady {
+    param([string]$Message = 'Status not loaded yet. Click Refresh first.')
+    if ($script:ui.Snapshot) { return $true }
+    $script:ui.Footer.Text = $Message
+    return $false
+}
+
 function Start-UiOperation {
     param([string]$Operation, $Request, [string]$Destination = '', [switch]$Elevated)
     if ($script:ui.Job) { return }
+    $jobDir = ''
     try {
         $jobDir = Join-Path (Join-Path $env:LOCALAPPDATA 'FixAudio\ui-jobs') ([guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $jobDir -Force | Out-Null
@@ -116,7 +150,11 @@ function Start-UiOperation {
         $script:ui.Footer.Text = switch ($Operation) { 'Repair' { 'Repairing defaults and watching for delayed changes. This can take about two minutes.' }; 'Driver' { 'Downloading and verifying VB-CABLE. Complete the driver installer when it opens.' }; 'Snapshot' { 'Checking devices, task settings, and installed apps...' }; default { "$Operation in progress..." } }
         foreach ($button in $script:ui.ActionButtons) { $button.Enabled = $false }
     }
-    catch { $script:ui.Footer.Text = $_.Exception.Message; $script:ui.Progress.Visible = $false }
+    catch {
+        Clear-UiJobDirectory $jobDir
+        if ($Operation -eq 'Snapshot') { $script:ui.NextRefresh = [DateTime]::UtcNow.AddSeconds(30) }
+        $script:ui.Footer.Text = $_.Exception.Message; $script:ui.Progress.Visible = $false
+    }
 }
 
 function Complete-UiOperation {
@@ -124,7 +162,7 @@ function Complete-UiOperation {
     if (-not $job) { return }
     if (-not $job.Process.HasExited) {
         if ($job.Operation -eq 'Snapshot' -and ([DateTime]::UtcNow - $job.StartedUtc).TotalSeconds -gt 45) {
-            $job.TimedOut = $true; $job.Process.Kill(); $job.Process.WaitForExit(2000) | Out-Null
+            $job.TimedOut = $true; Stop-UiWorkerProcess $job.Process
         }
         else { return }
     }
@@ -136,15 +174,13 @@ function Complete-UiOperation {
     }
     catch { $result = [pscustomobject]@{ Success = $false; Error = $_.Exception.Message; NeedsElevation = $false } }
     finally {
-        $job.Process.Dispose(); $script:ui.Job = $null; $script:ui.Progress.Visible = $false
-        foreach ($file in @('request.json', 'result.json', 'result.json.tmp', 'worker.log')) {
-            $path = Join-Path $job.Directory $file
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
-        }
-        Remove-Item -LiteralPath $job.Directory -ErrorAction SilentlyContinue
+        try { $job.Process.Dispose() } catch {}
+        $script:ui.Job = $null; $script:ui.Progress.Visible = $false
+        Clear-UiJobDirectory $job.Directory
         foreach ($button in $script:ui.ActionButtons) { $button.Enabled = $true }
     }
     if (-not $result.Success) {
+        if ($job.Operation -eq 'Snapshot') { $script:ui.NextRefresh = [DateTime]::UtcNow.AddSeconds(30) }
         if ($result.NeedsElevation -and -not $job.Elevated -and $job.Operation -ne 'Snapshot') {
             Start-UiOperation $job.Operation $job.Request $job.Destination -Elevated
             return
@@ -206,16 +242,17 @@ function Show-FixAudioWindow {
     $actions = New-Object Windows.Forms.FlowLayoutPanel; $actions.Dock = 'Fill'; $actions.WrapContents = $false; $layout.Controls.Add($actions, 0, 1)
     $script:ui.ActionButtons.Add((New-UiButton $actions 'Repair now' { Start-UiOperation 'Repair' } $true 135))
     $script:ui.ActionButtons.Add((New-UiButton $actions 'Refresh' { Start-UiOperation 'Snapshot' } $false 95))
-    $script:ui.Pause = New-UiButton $actions 'Pause automatic' { if ($script:ui.Snapshot.TaskState -eq 'Disabled') { Start-UiOperation 'Resume' } else { Start-UiOperation 'Pause' } } $false 155
+    $script:ui.Pause = New-UiButton $actions 'Pause automatic' { if (-not (Test-UiSnapshotReady)) { return }; if ($script:ui.Snapshot.TaskState -eq 'Disabled') { Start-UiOperation 'Resume' } else { Start-UiOperation 'Pause' } } $false 155
     $script:ui.ActionButtons.Add($script:ui.Pause)
     $script:ui.ActionButtons.Add((New-UiButton $actions 'Install / update' {
+        if (-not (Test-UiSnapshotReady 'Status not loaded yet. Click Refresh before installing or updating.')) { return }
         if ($script:ui.Snapshot.InstalledScript) { Start-UiOperation 'Update' }
         else {
             $dialog = New-Object Windows.Forms.FolderBrowserDialog; $dialog.Description = 'Choose a permanent installation folder'; $dialog.SelectedPath = $DefaultInstallDir
             try { if ($dialog.ShowDialog() -eq 'OK') { Start-UiOperation 'Install' ([pscustomobject]@{ Settings = Get-UiSettings }) (Join-Path $dialog.SelectedPath 'FixAudio.ps1') } } finally { $dialog.Dispose() }
         }
     } $false 145))
-    New-UiButton $actions 'Copy report' { if ($script:ui.Snapshot) { [Windows.Forms.Clipboard]::SetText((Get-DiagnosticReport $script:ui.Snapshot)); $script:ui.Footer.Text = 'Diagnostic report copied. Username, computer name, and user-profile paths were redacted.' } } $false 130 | Out-Null
+    New-UiButton $actions 'Copy report' { if (-not (Test-UiSnapshotReady)) { return }; try { [Windows.Forms.Clipboard]::SetText((Get-DiagnosticReport $script:ui.Snapshot)); $script:ui.Footer.Text = 'Diagnostic report copied. Username, computer name, and user-profile paths were redacted.' } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 130 | Out-Null
     $cards = New-Object Windows.Forms.TableLayoutPanel; $cards.Dock = 'Fill'; $cards.ColumnCount = 3; $layout.Controls.Add($cards, 0, 2)
     foreach ($i in 0..2) { $cards.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 33.333))) | Out-Null }
     foreach ($entry in @(@('PLAYBACK', 'Playback'), @('VOICE ROUTING', 'Voice'), @('AUTOMATIC REPAIR', 'Automation'))) {
@@ -244,7 +281,7 @@ function Show-FixAudioWindow {
     $script:ui.Provider.Add_SelectedIndexChanged($changed)
     foreach ($checkbox in @($script:ui.Comms, $script:ui.Unlock, $script:ui.Resume)) { $checkbox.Add_CheckedChanged($changed) }
     New-UiLabel $options 'These options reclaim your configured defaults after the event. Runs are short, with a two-minute cooldown. Pause automatic repair when using another output intentionally.' 44 394 810 50 10 | Out-Null
-    $save = New-UiButton $options 'Save options' { if (-not $script:ui.Snapshot.InstalledScript) { $script:ui.Footer.Text = 'Choose your options, then use Install / update on Overview.' } else { Start-UiOperation 'Options' ([pscustomobject]@{ Settings = Get-UiSettings }) } } $true 145
+    $save = New-UiButton $options 'Save options' { if (-not (Test-UiSnapshotReady)) { return }; if (-not $script:ui.Snapshot.InstalledScript) { $script:ui.Footer.Text = 'Choose your options, then use Install / update on Overview.' } else { Start-UiOperation 'Options' ([pscustomobject]@{ Settings = Get-UiSettings }) } } $true 145
     $save.Location = New-Object Drawing.Point(22, 461); $script:ui.ActionButtons.Add($save)
 
     $guide = $script:ui.Pages['Setup guide']; $guide.BackColor = [Drawing.Color]::White
@@ -264,13 +301,27 @@ A headset chime confirms audible playback. Check the Listen destination and spat
 "@
     New-UiLabel $guide $guideText 22 72 850 330 11 | Out-Null
     $guideButtons = New-Object Windows.Forms.FlowLayoutPanel; $guideButtons.SetBounds(22, 411, 860, 95); $guide.Controls.Add($guideButtons)
-    New-UiButton $guideButtons 'Sound settings' { Start-Process 'ms-settings:sound' } $false 145 | Out-Null
-    New-UiButton $guideButtons 'Recording devices' { Start-Process control.exe -ArgumentList 'mmsys.cpl,,1' } $false 165 | Out-Null
-    New-UiButton $guideButtons 'Open SteelSeries' { $paths = @("$env:ProgramFiles\SteelSeries\GG\SteelSeriesGG.exe", "${env:ProgramFiles(x86)}\SteelSeries\GG\SteelSeriesGG.exe"); $found = $paths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($found) { Start-Process $found } else { Start-Process 'https://steelseries.com/gg' } } $false 150 | Out-Null
-    New-UiButton $guideButtons 'Spatial app store' { $query = if ($script:ui.Provider.SelectedItem -eq 'Dolby') { 'Dolby Access' } else { 'DTS Sound Unbound' }; Start-Process ('ms-windows-store://search/?query=' + [Uri]::EscapeDataString($query)) } $false 150 | Out-Null
-    New-UiButton $guideButtons 'Test sound' { try { $wav = Join-Path $env:SystemRoot 'Media\Windows Notify.wav'; $player = New-Object Media.SoundPlayer($wav); $player.Play(); $script:ui.Footer.Text = 'Listen for the headset chime, then confirm the route and spatial format in Windows.' } catch { $script:ui.Footer.Text = $_.Exception.Message } } $true 135 | Out-Null
+    New-UiButton $guideButtons 'Sound settings' { try { Start-Process 'ms-settings:sound' } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 145 | Out-Null
+    New-UiButton $guideButtons 'Recording devices' { try { Start-Process control.exe -ArgumentList 'mmsys.cpl,,1' } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 165 | Out-Null
+    New-UiButton $guideButtons 'Open SteelSeries' { try { $paths = @("$env:ProgramFiles\SteelSeries\GG\SteelSeriesGG.exe", "${env:ProgramFiles(x86)}\SteelSeries\GG\SteelSeriesGG.exe"); $found = $paths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($found) { Start-Process $found } else { Start-Process 'https://steelseries.com/gg' } } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 150 | Out-Null
+    New-UiButton $guideButtons 'Spatial app store' { try { $query = if ($script:ui.Provider.SelectedItem -eq 'Dolby') { 'Dolby Access' } else { 'DTS Sound Unbound' }; Start-Process ('ms-windows-store://search/?query=' + [Uri]::EscapeDataString($query)) } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 150 | Out-Null
+    New-UiButton $guideButtons 'Test sound' {
+        try {
+            $mediaDir = Join-Path $env:SystemRoot 'Media'
+            $wav = @('Windows Notify System Generic.wav', 'chimes.wav', 'Windows Notify.wav') | ForEach-Object { Join-Path $mediaDir $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if ($wav) {
+                $player = New-Object Media.SoundPlayer($wav)
+                try { $player.Play() } finally { $player.Dispose() }
+            }
+            else {
+                [System.Media.SystemSounds]::Asterisk.Play()
+            }
+            $script:ui.Footer.Text = 'Listen for the headset chime, then confirm the route and spatial format in Windows.'
+        }
+        catch { $script:ui.Footer.Text = $_.Exception.Message }
+    } $true 135 | Out-Null
     $driver = New-UiButton $guideButtons 'Install VB-CABLE' { Start-UiOperation 'Driver' } $false 150; $script:ui.ActionButtons.Add($driver)
-    New-UiButton $guideButtons 'VB-Audio website' { Start-Process 'https://vb-audio.com/Cable/' } $false 155 | Out-Null
+    New-UiButton $guideButtons 'VB-Audio website' { try { Start-Process 'https://vb-audio.com/Cable/' } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 155 | Out-Null
 
     $history = $script:ui.Pages['History & logs']
     $historyLayout = New-Object Windows.Forms.TableLayoutPanel; $historyLayout.Dock = 'Fill'; $historyLayout.ColumnCount = 1; $historyLayout.RowCount = 4; $history.Controls.Add($historyLayout)
@@ -280,8 +331,8 @@ A headset chime confirms audible playback. Check the Listen destination and spat
     $script:ui.Backups = New-Object Windows.Forms.ListView; $script:ui.Backups.Dock = 'Fill'; $script:ui.Backups.View = 'Details'; $script:ui.Backups.FullRowSelect = $true; $script:ui.Backups.MultiSelect = $false; $script:ui.Backups.Columns.Add('BACKUP CREATED', 250) | Out-Null; $script:ui.Backups.Columns.Add('VERSION', 140) | Out-Null; $script:ui.Backups.Columns.Add('VALIDATION', 440) | Out-Null; $historyLayout.Controls.Add($script:ui.Backups, 0, 1)
     $historyActions = New-Object Windows.Forms.FlowLayoutPanel; $historyActions.Dock = 'Fill'; $historyActions.WrapContents = $false; $historyLayout.Controls.Add($historyActions, 0, 2)
     $restore = New-UiButton $historyActions 'Restore selected' { if ($script:ui.Backups.SelectedItems.Count -eq 0) { $script:ui.Footer.Text = 'Select a backup first.'; return }; if ([Windows.Forms.MessageBox]::Show('Restore this script, its saved options, and task? A backup of the current installation will be kept. Audio routing will not change immediately.', 'Restore FixAudio', 'YesNo', 'Question') -eq 'Yes') { Start-UiOperation 'Restore' ([pscustomobject]@{ BackupPath = $script:ui.Backups.SelectedItems[0].Tag }) } } $false 165; $script:ui.ActionButtons.Add($restore)
-    New-UiButton $historyActions 'Export report' { if (-not $script:ui.Snapshot) { return }; $saveDialog = New-Object Windows.Forms.SaveFileDialog; $saveDialog.Filter = 'Text report (*.txt)|*.txt'; $saveDialog.FileName = 'FixAudio-report.txt'; try { if ($saveDialog.ShowDialog() -eq 'OK') { Get-DiagnosticReport $script:ui.Snapshot | Set-Content -LiteralPath $saveDialog.FileName -Encoding UTF8; $script:ui.Footer.Text = 'Redacted diagnostic report saved.' } } finally { $saveDialog.Dispose() } } $false 140 | Out-Null
-    New-UiButton $historyActions 'Open full log' { $path = Join-Path $env:USERPROFILE 'FixAudio.log'; if (Test-Path -LiteralPath $path) { Start-Process notepad.exe -ArgumentList ('"' + $path + '"') } } $false 140 | Out-Null
+    New-UiButton $historyActions 'Export report' { if (-not (Test-UiSnapshotReady)) { return }; $saveDialog = New-Object Windows.Forms.SaveFileDialog; $saveDialog.Filter = 'Text report (*.txt)|*.txt'; $saveDialog.FileName = 'FixAudio-report.txt'; try { if ($saveDialog.ShowDialog() -eq 'OK') { Get-DiagnosticReport $script:ui.Snapshot | Set-Content -LiteralPath $saveDialog.FileName -Encoding UTF8; $script:ui.Footer.Text = 'Redacted diagnostic report saved.' } } catch { $script:ui.Footer.Text = $_.Exception.Message } finally { $saveDialog.Dispose() } } $false 140 | Out-Null
+    New-UiButton $historyActions 'Open full log' { $path = Join-Path $env:USERPROFILE 'FixAudio.log'; if (-not (Test-Path -LiteralPath $path)) { $script:ui.Footer.Text = 'No log file found yet.'; return }; try { Start-Process notepad.exe -ArgumentList ('"' + $path + '"') } catch { $script:ui.Footer.Text = $_.Exception.Message } } $false 140 | Out-Null
     $uninstall = New-UiButton $historyActions 'Uninstall FixAudio' { if ([Windows.Forms.MessageBox]::Show('Remove only the FixAudio task, installed script, and options? Drivers, spatial apps, logs, backups, and current Windows routing will be kept.', 'Uninstall FixAudio', 'YesNo', 'Warning') -eq 'Yes') { Start-UiOperation 'Uninstall' } } $false 170; $uninstall.ForeColor = [Drawing.ColorTranslator]::FromHtml('#A33145'); $script:ui.ActionButtons.Add($uninstall)
     $script:ui.Log = New-Object Windows.Forms.TextBox; $script:ui.Log.Dock = 'Fill'; $script:ui.Log.Multiline = $true; $script:ui.Log.ReadOnly = $true; $script:ui.Log.ScrollBars = 'Both'; $script:ui.Log.WordWrap = $false; $script:ui.Log.Font = New-Object Drawing.Font('Consolas', 9); $script:ui.Log.BackColor = [Drawing.Color]::White; $historyLayout.Controls.Add($script:ui.Log, 0, 3)
     Set-UiPage 'Overview'
@@ -299,10 +350,15 @@ A headset chime confirms audible playback. Check the Listen destination and spat
     $form.Add_Shown({ Start-UiOperation 'Snapshot'; $timer.Start() })
     $form.Add_FormClosing({
         param($sender, $eventArgs)
-        if ($script:ui.Job -and $script:ui.Job.Operation -ne 'Snapshot') { $eventArgs.Cancel = $true; $script:ui.Footer.Text = 'Wait for the current operation to finish before closing.' }
-        elseif ($script:ui.Job) {
-            if (-not $script:ui.Job.Process.HasExited) { $script:ui.Job.Process.Kill(); $script:ui.Job.Process.WaitForExit(2000) | Out-Null }
-            Complete-UiOperation
+        if ($script:ui.Job -and $script:ui.Job.Operation -ne 'Snapshot') {
+            $choice = [Windows.Forms.MessageBox]::Show("A background $($script:ui.Job.Operation) operation is still running. Stop it and close FixAudio?", 'FixAudio', 'YesNo', 'Warning')
+            if ($choice -ne 'Yes') { $eventArgs.Cancel = $true; $script:ui.Footer.Text = 'Wait for the current operation to finish before closing.'; return }
+        }
+        if ($script:ui.Job) {
+            $job = $script:ui.Job; $script:ui.Job = $null
+            Stop-UiWorkerProcess $job.Process
+            try { $job.Process.Dispose() } catch {}
+            Clear-UiJobDirectory $job.Directory
         }
     })
     try { $form.ShowDialog() | Out-Null }

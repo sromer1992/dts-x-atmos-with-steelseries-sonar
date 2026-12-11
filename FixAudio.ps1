@@ -34,7 +34,24 @@ function Write-Log {
     param([string]$Message, [string]$Level = 'INFO')
     $entry = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
     Write-Host $entry
-    if ($LogFile) { Add-Content -LiteralPath $LogFile -Value $entry -Encoding UTF8 -ErrorAction Stop }
+    if (-not $LogFile) { return }
+    $parent = Split-Path -Parent $LogFile
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        try { New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null } catch {}
+    }
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Add-Content -LiteralPath $LogFile -Value $entry -Encoding UTF8 -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($attempt -eq 5) {
+                Write-Warning "Could not append to log '$LogFile': $($_.Exception.Message)"
+                return
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    }
 }
 
 function Read-Configuration {
@@ -77,11 +94,16 @@ function Get-TargetDevice {
 function Wait-ForSonar {
     Write-Log "Waiting for CABLE and Sonar audio endpoints (max ${MaxWaitSeconds}s)..."
     for ($elapsed = 0; $elapsed -lt $MaxWaitSeconds; $elapsed += $PollIntervalSeconds) {
-        $devices = @(Get-AudioDevice -List -ErrorAction Stop)
-        $cable = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $PlaybackDeviceName) })
-        $bridge = @($devices | Where-Object { $_.Type -eq 'Recording' -and (Test-EndpointName $_.Name $ListenSourceName) })
-        $sonar = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $SonarPlaybackDeviceName) })
-        if ($cable.Count -gt 0 -and $bridge.Count -gt 0 -and $sonar.Count -gt 0) { return }
+        try {
+            $devices = @(Get-AudioDevice -List -ErrorAction Stop)
+            $cable = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $PlaybackDeviceName) })
+            $bridge = @($devices | Where-Object { $_.Type -eq 'Recording' -and (Test-EndpointName $_.Name $ListenSourceName) })
+            $sonar = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $SonarPlaybackDeviceName) })
+            if ($cable.Count -gt 0 -and $bridge.Count -gt 0 -and $sonar.Count -gt 0) { return }
+        }
+        catch {
+            Write-Log "Audio device query failed while waiting for endpoints (retrying): $_" 'WARN'
+        }
         Start-Sleep -Seconds $PollIntervalSeconds
     }
     Write-Log 'Required endpoints did not all become ready. Attempting repair; final checks will identify missing endpoints.' 'WARN'
@@ -90,8 +112,14 @@ function Wait-ForSonar {
 function Wait-ForDevice {
     Write-Log "Waiting for '$PlaybackDeviceName' (max ${DevicePollSeconds}s)..."
     for ($elapsed = 0; $elapsed -lt $DevicePollSeconds; $elapsed += 2) {
-        $device = Get-TargetDevice
-        if ($device) { return $device }
+        try {
+            $device = Get-TargetDevice
+            if ($device) { return $device }
+        }
+        catch {
+            if ($_.Exception.Message -like 'Multiple playback endpoints match*') { throw }
+            Write-Log "Audio device query failed while waiting for '$PlaybackDeviceName' (retrying): $_" 'WARN'
+        }
         Start-Sleep -Seconds 2
     }
     throw "Playback endpoint '$PlaybackDeviceName' is unavailable. Check the VB-CABLE installation."
@@ -131,6 +159,7 @@ function Set-DefaultDevice {
 function Watch-DefaultDevices {
     param($Target)
     Write-Log "Watching requested playback/communications defaults for $($RetryCount * $RetryDelaySeconds)s..."
+    $nudgedAfterReclaim = $false
     for ($i = 1; $i -le $RetryCount; $i++) {
         Start-Sleep -Seconds $RetryDelaySeconds
         try {
@@ -139,7 +168,12 @@ function Watch-DefaultDevices {
             }
             else {
                 Write-Log "Watch pass ${i}/${RetryCount}: a requested default changed; reclaiming it." 'WARN'
-                if (Set-DefaultDevice $Target) { Invoke-SpatialAppOnce }
+                if (Set-DefaultDevice $Target) {
+                    if (-not $script:SpatialAppHandled -or -not $nudgedAfterReclaim) {
+                        Invoke-SpatialAppOnce -Force
+                        $nudgedAfterReclaim = $true
+                    }
+                }
             }
         }
         catch { Write-Log "Watch pass ${i}/${RetryCount}: audio query failed: $_" 'WARN' }
@@ -147,7 +181,8 @@ function Watch-DefaultDevices {
 }
 
 function Invoke-SpatialAppOnce {
-    if (-not $script:SpatialAppHandled) {
+    param([switch]$Force)
+    if ($Force -or -not $script:SpatialAppHandled) {
         $script:SpatialAppHandled = $true
         Start-SpatialApp
     }
@@ -157,7 +192,11 @@ function Test-RecoveryCooldown {
     if (-not (Test-Path -LiteralPath $RunStatePath)) { return $false }
     try {
         $last = Get-Content -LiteralPath $RunStatePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        $age = ([DateTime]::UtcNow - [DateTime]::Parse($last.CompletedUtc).ToUniversalTime()).TotalSeconds
+        if ($last.ExitCode -ne 0) { return $false }
+        if (-not [bool]$last.Automatic) { return $false }
+        $completed = if ($last.CompletedUtc -is [DateTime]) { $last.CompletedUtc.ToUniversalTime() }
+            else { [DateTime]::Parse([string]$last.CompletedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }
+        $age = ([DateTime]::UtcNow - $completed).TotalSeconds
         return ($age -ge 0 -and $age -lt $RecoveryCooldownSeconds)
     }
     catch { return $false }
@@ -201,17 +240,39 @@ function Get-SpatialAppSelection {
     return $installed[0]
 }
 
+function Test-ProcessActive {
+    param($Process)
+    try {
+        $threads = @($Process.Threads)
+        if ($threads.Count -eq 0) { return $false }
+        foreach ($thread in $threads) {
+            if ($thread.ThreadState -ne [System.Diagnostics.ThreadState]::Wait -or
+                $thread.WaitReason -ne [System.Diagnostics.ThreadWaitReason]::Suspended) {
+                return $true
+            }
+        }
+        return $false
+    }
+    catch {
+        try { return (-not $Process.HasExited) }
+        catch { return $false }
+    }
+}
+
 function Get-SpatialWindowHandle {
-    # Return visible top-level windows titled exactly $Title. DTS Sound Unbound and Dolby Access
-    # are packaged (UWP) apps whose window is an ApplicationFrameWindow owned by ApplicationFrameHost.exe,
-    # so the title bar -- not the app's own process -- is the reliable way to find the window. The
-    # exact title and window class keep a browser tab or folder that mentions the app from matching.
-    param([string]$Title)
+    # Return visible top-level ApplicationFrameWindow handles for the spatial app. Prefer matching
+    # the hosted child window's PID against $ProcessPattern (immune to localization/title changes),
+    # falling back to an exact title match when no process pattern matches.
+    param([string]$Title, [string]$ProcessPattern = '')
     if (-not ([System.Management.Automation.PSTypeName]'FixAudio.AppWindow').Type) {
         Add-Type -ErrorAction Stop -Namespace FixAudio -Name AppWindow -MemberDefinition @'
 public delegate bool EnumProc(System.IntPtr hWnd, System.IntPtr lParam);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool EnumWindows(EnumProc lpEnumFunc, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool EnumChildWindows(System.IntPtr hWndParent, EnumProc lpEnumFunc, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint lpdwProcessId);
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern int GetWindowText(System.IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -224,19 +285,42 @@ public static extern bool IsWindowVisible(System.IntPtr hWnd);
 public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.IntPtr wParam, System.IntPtr lParam);
 '@
     }
+    $targetPids = @()
+    if ($ProcessPattern) {
+        $targetPids = @(Get-Process -Name $ProcessPattern -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    }
     $script:spatialHandles = New-Object 'System.Collections.Generic.List[System.IntPtr]'
     $enum = [FixAudio.AppWindow+EnumProc] {
         param([System.IntPtr]$hWnd, [System.IntPtr]$lParam)
         if ([FixAudio.AppWindow]::IsWindowVisible($hWnd)) {
-            $length = [FixAudio.AppWindow]::GetWindowTextLength($hWnd)
-            if ($length -gt 0) {
-                $builder = New-Object System.Text.StringBuilder ($length + 1)
-                [void][FixAudio.AppWindow]::GetWindowText($hWnd, $builder, $builder.Capacity)
-                if ($builder.ToString() -ceq $Title) {
-                    $class = New-Object System.Text.StringBuilder 64
-                    [void][FixAudio.AppWindow]::GetClassName($hWnd, $class, $class.Capacity)
-                    if ($class.ToString() -ceq 'ApplicationFrameWindow') { $script:spatialHandles.Add($hWnd) }
+            $class = New-Object System.Text.StringBuilder 64
+            [void][FixAudio.AppWindow]::GetClassName($hWnd, $class, $class.Capacity)
+            if ($class.ToString() -ceq 'ApplicationFrameWindow') {
+                $matched = $false
+                if ($targetPids.Count -gt 0) {
+                    $script:childPidMatched = $false
+                    $childEnum = [FixAudio.AppWindow+EnumProc] {
+                        param([System.IntPtr]$childHwnd, [System.IntPtr]$childParam)
+                        [uint32]$childPid = 0
+                        [void][FixAudio.AppWindow]::GetWindowThreadProcessId($childHwnd, [ref]$childPid)
+                        if ($targetPids -contains [int]$childPid) {
+                            $script:childPidMatched = $true
+                            return $false
+                        }
+                        return $true
+                    }
+                    [void][FixAudio.AppWindow]::EnumChildWindows($hWnd, $childEnum, [System.IntPtr]::Zero)
+                    $matched = $script:childPidMatched
                 }
+                if (-not $matched -and $Title) {
+                    $length = [FixAudio.AppWindow]::GetWindowTextLength($hWnd)
+                    if ($length -gt 0) {
+                        $builder = New-Object System.Text.StringBuilder ($length + 1)
+                        [void][FixAudio.AppWindow]::GetWindowText($hWnd, $builder, $builder.Capacity)
+                        if ($builder.ToString() -ceq $Title) { $matched = $true }
+                    }
+                }
+                if ($matched) { $script:spatialHandles.Add($hWnd) }
             }
         }
         return $true
@@ -247,27 +331,32 @@ public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.IntPt
 
 function Close-SpatialAppWindow {
     # Wait for the spatial app's window to actually appear (a cold UWP start can take well over
-    # 5 seconds), then ask it to close gracefully with WM_CLOSE. Never force-kill an application.
-    param([string]$Title)
+    # 5 seconds), give it a brief settle beat past its splash screen, then ask it to close
+    # gracefully with WM_CLOSE. Never force-kill an application.
+    param([string]$Title, [string]$ProcessPattern = '')
     $wmClose = [uint32]0x0010
     $deadline = (Get-Date).AddSeconds(20)
     $handles = @()
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
-        $handles = @(Get-SpatialWindowHandle -Title $Title)
-        if ($handles.Count -gt 0) {
-            foreach ($handle in $handles) { [void][FixAudio.AppWindow]::PostMessage($handle, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero) }
-            break
-        }
+        $handles = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
+        if ($handles.Count -gt 0) { break }
     }
     if ($handles.Count -eq 0) {
         Write-Log "$Title window did not appear within 20s; nothing to close."
         return
     }
-    # Give the window a moment to disappear, then retry the graceful close once if it lingers.
     Start-Sleep -Seconds 2
-    $remaining = @(Get-SpatialWindowHandle -Title $Title)
-    foreach ($handle in $remaining) { [void][FixAudio.AppWindow]::PostMessage($handle, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero) }
+    $handles = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
+    foreach ($handle in $handles) { [void][FixAudio.AppWindow]::PostMessage($handle, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero) }
+    # Give the window a moment to disappear, retry the graceful close once if it lingers, and re-check.
+    Start-Sleep -Seconds 2
+    $remaining = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
+    if ($remaining.Count -gt 0) {
+        foreach ($handle in $remaining) { [void][FixAudio.AppWindow]::PostMessage($handle, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero) }
+        Start-Sleep -Seconds 2
+        $remaining = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
+    }
     if ($remaining.Count -gt 0) {
         Write-Log "$Title did not close its window on request; close it manually if it stays open." 'WARN'
     }
@@ -280,7 +369,8 @@ function Start-SpatialApp {
     try {
         $app = Get-SpatialAppSelection
         if (-not $app) { return }
-        if (Get-Process -Name $app.Proc -ErrorAction SilentlyContinue) {
+        $activeProcesses = @(Get-Process -Name $app.Proc -ErrorAction SilentlyContinue | Where-Object { Test-ProcessActive $_ })
+        if ($activeProcesses.Count -gt 0) {
             Write-Log "$($app.Label) is already running. Spatial format remains unverified."
             return
         }
@@ -291,9 +381,9 @@ function Start-SpatialApp {
         Start-Process -FilePath "shell:AppsFolder\$aumid" -ErrorAction Stop
         Write-Log "$($app.Label) launch requested. This does not verify or select the Windows spatial format."
         # Nudging the app registers its spatial processing with Windows; its window does not need
-        # to stay open. Close it by its title (see Close-SpatialAppWindow) -- closing by the app's
-        # own process handle fails for these UWP apps because their window lives on another process.
-        try { Close-SpatialAppWindow -Title $app.Label }
+        # to stay open. Close it by hosted child PID / title (see Close-SpatialAppWindow) -- closing
+        # by the app's own process handle fails for these UWP apps because their window lives on another process.
+        try { Close-SpatialAppWindow -Title $app.Label -ProcessPattern $app.Proc }
         catch { Write-Log "Could not close the $($app.Label) window automatically: $_" 'WARN' }
     }
     catch { Write-Log "Spatial app launch failed: $_" 'WARN' }
@@ -328,10 +418,20 @@ function Invoke-FinalChecks {
 
 function Main {
     $script:SpatialAppHandled = $false
-    if ($LogFile -and (Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt ($LogMaxKB * 1KB)) {
-        $lines = @(Get-Content -LiteralPath $LogFile -ErrorAction Stop)
-        $lines | Select-Object -Last ([Math]::Max(1, [int]($lines.Count / 2))) |
-            Set-Content -LiteralPath $LogFile -Encoding UTF8 -ErrorAction Stop
+    if (-not $CheckOnly -and $LogFile -and (Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt ($LogMaxKB * 1KB)) {
+        $tempLog = $LogFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            $lines = @(Get-Content -LiteralPath $LogFile -ErrorAction Stop)
+            $lines | Select-Object -Last ([Math]::Max(1, [int]($lines.Count / 2))) |
+                Set-Content -LiteralPath $tempLog -Encoding UTF8 -ErrorAction Stop
+            [IO.File]::Replace($tempLog, $LogFile, [NullString]::Value)
+        }
+        catch {
+            Write-Warning "Could not trim log '$LogFile': $($_.Exception.Message)"
+        }
+        finally {
+            if (Test-Path -LiteralPath $tempLog) { Remove-Item -LiteralPath $tempLog -Force -ErrorAction SilentlyContinue }
+        }
     }
     Read-Configuration
     $hash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'FixAudio.ps1') -Algorithm SHA256 -ErrorAction Stop).Hash

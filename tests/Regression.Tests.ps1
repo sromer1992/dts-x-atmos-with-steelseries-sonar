@@ -5,6 +5,7 @@ $packageRoot = Split-Path -Parent $PSScriptRoot
 $runtimePath = Join-Path $packageRoot 'FixAudio.ps1'
 $setupPath = Join-Path $packageRoot 'Setup.ps1'
 $script:passed = 0
+$script:failed = New-Object 'System.Collections.Generic.List[string]'
 
 function Assert-True { param($Value, [string]$Message); if (-not $Value) { throw $Message } }
 function Assert-Throws {
@@ -14,21 +15,42 @@ function Assert-Throws {
 }
 function Test-Case {
     param([string]$Name, [scriptblock]$Action)
-    & $Action
-    $script:passed++
-    Write-Host "PASS: $Name"
+    try {
+        & $Action
+        $script:passed++
+        Write-Host "PASS: $Name"
+    }
+    catch {
+        $script:failed.Add("$Name`: $($_.Exception.Message)")
+        Write-Host "FAIL: $Name - $($_.Exception.Message)"
+    }
 }
 
-foreach ($path in @($runtimePath, $setupPath)) {
+$allScripts = @(
+    'FixAudio.ps1',
+    'FixAudio.Core.ps1',
+    'FixAudio.Management.ps1',
+    'FixAudio.UI.ps1',
+    'Setup.ps1',
+    'Build-Release.ps1'
+) | ForEach-Object { Join-Path $packageRoot $_ }
+foreach ($path in $allScripts) {
     $tokens = $null; $parseErrors = $null
     [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors) | Out-Null
     Assert-True ($parseErrors.Count -eq 0) "Syntax errors in $path"
 }
 
 . $runtimePath
+$script:origInitializeAudioModule = (Get-Item Function:\Initialize-AudioModule).ScriptBlock
+$script:origReadConfiguration = (Get-Item Function:\Read-Configuration).ScriptBlock
+$script:origStartSpatialApp = (Get-Item Function:\Start-SpatialApp).ScriptBlock
+$script:defaultStartSleep = { param($Seconds); $script:sleeps++ }
+$script:defaultGetProcess = { [CmdletBinding()]param($Name); [pscustomobject]@{ Name = $Name } }
+$script:defaultImportModule = { [CmdletBinding()]param($Name, $RequiredVersion) }
+
 function Write-Log { param($Message, $Level); $script:messages.Add("[$Level] $Message") }
-function Start-Sleep { param($Seconds); $script:sleeps++ }
-function Get-Process { [CmdletBinding()]param($Name); [pscustomobject]@{ Name = $Name } }
+Set-Item Function:\Start-Sleep -Value $script:defaultStartSleep
+Set-Item Function:\Get-Process -Value $script:defaultGetProcess
 function Get-AudioDevice {
     [CmdletBinding()]param([switch]$List, [switch]$Playback, [switch]$PlaybackCommunication)
     if ($script:queryFailure) { Write-Error 'Simulated endpoint query failure'; return }
@@ -54,13 +76,20 @@ function Get-AppxPackage {
 function Start-Process { [CmdletBinding()]param($FilePath); $script:appStarts++ }
 function Install-Module { [CmdletBinding()]param($Name); throw 'Runtime attempted a network install.' }
 function Reset-Audio {
+    Set-Item Function:\script:Start-Sleep -Value $script:defaultStartSleep
+    Set-Item Function:\script:Get-Process -Value $script:defaultGetProcess
+    Set-Item Function:\script:Import-Module -Value $script:defaultImportModule
+    Set-Item Function:\script:Initialize-AudioModule -Value $script:origInitializeAudioModule
+    Set-Item Function:\script:Read-Configuration -Value $script:origReadConfiguration
+    Set-Item Function:\script:Start-SpatialApp -Value $script:origStartSpatialApp
     $script:messages = New-Object 'System.Collections.Generic.List[string]'
     $script:sleeps = 0; $script:setCalls = 0; $script:appStarts = 0
     $script:setFailure = $false; $script:queryFailure = $false; $script:ignoreSetter = $false
     $script:failNextSet = $false; $script:SpatialAppHandled = $false
     $script:hasDTS = $true; $script:hasDolby = $true
     $script:playbackID = 'cable'; $script:commsID = 'cable'
-    $script:SetCommunications = $true
+    $script:SetCommunications = $true; $script:CheckOnly = $false; $script:LogFile = $null
+    $script:SpatialAppPreference = 'Auto'
     $script:devices = @(
         [pscustomobject]@{ ID = 'cable'; Type = 'Playback'; Name = 'CABLE Input (VB-Audio Virtual Cable)' },
         [pscustomobject]@{ ID = 'bridge'; Type = 'Recording'; Name = 'CABLE Output (VB-Audio Virtual Cable)' },
@@ -142,7 +171,7 @@ Test-Case 'A missing dependency fails without trying an online installation' {
     function Import-Module { [CmdletBinding()]param($Name, $RequiredVersion); throw 'Missing module' }
     Assert-True (-not (Initialize-AudioModule)) 'Missing module did not fail.'
 }
-Test-Case 'A delayed recovery launches the spatial app exactly once' {
+Test-Case 'A delayed recovery launches the spatial app and allows one post-reclaim nudge per watch' {
     Reset-Audio
     $script:failNextSet = $true; $script:commsID = 'chat'; $script:launchCount = 0
     function Initialize-AudioModule { $true }
@@ -151,9 +180,14 @@ Test-Case 'A delayed recovery launches the spatial app exactly once' {
     $LogFile = $null; $CheckOnly = $false
     Assert-True ((Main) -eq 0) 'Delayed recovery did not finish successfully.'
     Assert-True ($script:launchCount -eq 1) 'The spatial app was skipped after delayed recovery.'
-    $script:commsID = 'chat-again'
+    $script:drifts = 0
+    function Start-Sleep {
+        param($Seconds)
+        $script:sleeps++
+        if ($Seconds -gt 1 -and $script:drifts -lt 2) { $script:drifts++; $script:commsID = "chat-$script:drifts" }
+    }
     Watch-DefaultDevices (Get-TargetDevice)
-    Assert-True ($script:launchCount -eq 1) 'The app was launched more than once during recovery.'
+    Assert-True ($script:launchCount -eq 2) "Expected exactly one post-reclaim nudge during the watch loop, got $($script:launchCount)."
 }
 Test-Case 'Ready endpoints avoid waiting for the GG frontend' {
     Reset-Audio
@@ -173,7 +207,7 @@ Test-Case 'Endpoint readiness waits for a delayed Sonar endpoint' {
 . $setupPath
 function Import-Module { [CmdletBinding()]param($Name, $RequiredVersion) }
 function Get-ScheduledTaskInfo { [CmdletBinding()]param($TaskName, $TaskPath); [pscustomobject]@{ LastRunTime = [DateTime]'2026-01-01'; LastTaskResult = 0 } }
-$script:testRoot = Join-Path $packageRoot ('.FixAudio-regression-' + [guid]::NewGuid().ToString('N'))
+$script:testRoot = Join-Path $env:TEMP ('.FixAudio-regression-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:testRoot | Out-Null
 $script:userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Initialize-SetupAudioModule { if ($script:failure -eq 'Dependency') { throw 'Simulated dependency failure' } }
@@ -300,13 +334,21 @@ try {
         Assert-Throws { Publish-FixAudio -Destination $script:destination } '*FixAudio is running*'
         Assert-True ((Get-FileHash -LiteralPath $script:destination).Hash -eq $script:oldHash) 'Running installation was changed.'
     }
-    Test-Case 'Automatic cooldown handles recent, old, and corrupt run-state files' {
+    Test-Case 'Automatic cooldown throttles only recent successful automatic runs' {
         Reset-Deployment
         $RunStatePath = Join-Path $script:caseDir 'last-run.json'
+        $Automatic = $true
         Save-RunResult -ExitCode 1 -StartedUtc ([DateTime]::UtcNow) -ErrorMessage 'Test failure'
-        Assert-True (Test-RecoveryCooldown) 'A recent automatic repair was not throttled.'
+        Assert-True (-not (Test-RecoveryCooldown)) 'A failed automatic run incorrectly suppressed recovery.'
         $state = Get-Content -LiteralPath $RunStatePath -Raw | ConvertFrom-Json
-        Assert-True ($state.ExitCode -eq 1 -and $state.Error -eq 'Test failure') 'Run outcome was not recorded.'
+        Assert-True ($state.ExitCode -eq 1 -and $state.Error -eq 'Test failure' -and $state.Automatic) 'Run outcome was not recorded.'
+        $Automatic = $false
+        Save-RunResult -ExitCode 0 -StartedUtc ([DateTime]::UtcNow)
+        Assert-True (-not (Test-RecoveryCooldown)) 'A manual run incorrectly suppressed automatic recovery.'
+        $Automatic = $true
+        Save-RunResult -ExitCode 0 -StartedUtc ([DateTime]::UtcNow)
+        Assert-True (Test-RecoveryCooldown) 'A recent successful automatic repair was not throttled.'
+        $state = Get-Content -LiteralPath $RunStatePath -Raw | ConvertFrom-Json
         $state.CompletedUtc = [DateTime]::UtcNow.AddMinutes(-5).ToString('o')
         $state | ConvertTo-Json | Set-Content -LiteralPath $RunStatePath
         Assert-True (-not (Test-RecoveryCooldown)) 'An old run still blocked recovery.'
@@ -383,9 +425,19 @@ try {
         Reset-Deployment
         '{"SetCommunications":false,"SpatialApp":"Dolby"}' | Set-Content -LiteralPath $script:configFile
         $personal = Join-Path $script:caseDir 'personal-document.txt'; 'Keep' | Set-Content -LiteralPath $personal
-        $result = Uninstall-FixAudio
-        Assert-True ($null -eq $script:taskState -and -not (Test-Path -LiteralPath $script:destination) -and -not (Test-Path -LiteralPath $script:configFile)) 'Managed files/task were not removed.'
-        Assert-True ((Test-Path -LiteralPath $personal) -and (Test-Path -LiteralPath $result.Backup)) 'Uninstall removed unrelated files or backups.'
+        $previousLocalAppData = $env:LOCALAPPDATA
+        $isolatedLocalAppData = Join-Path $script:caseDir 'localappdata'
+        $dummyRunState = Join-Path $isolatedLocalAppData 'FixAudio\last-run.json'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dummyRunState) -Force | Out-Null
+        '{"ExitCode":0}' | Set-Content -LiteralPath $dummyRunState -Encoding UTF8
+        try {
+            $env:LOCALAPPDATA = $isolatedLocalAppData
+            $result = Uninstall-FixAudio
+            Assert-True ($null -eq $script:taskState -and -not (Test-Path -LiteralPath $script:destination) -and -not (Test-Path -LiteralPath $script:configFile)) 'Managed files/task were not removed.'
+            Assert-True (-not (Test-Path -LiteralPath $dummyRunState)) 'Stale last-run.json was not removed during uninstall.'
+            Assert-True ((Test-Path -LiteralPath $personal) -and (Test-Path -LiteralPath $result.Backup)) 'Uninstall removed unrelated files or backups.'
+        }
+        finally { $env:LOCALAPPDATA = $previousLocalAppData }
     }
     Test-Case 'Diagnostic reports redact local account and machine details' {
         $snapshot = [pscustomobject]@{ Version = 'test'; InstalledVersion = 'test'; TaskState = 'Ready'; LastTaskRun = ''; LastTaskResult = ''; Playback = ''; Communications = ''; Settings = @{}; Checks = @(); ManualChecks = 'Unverified'; Log = @("$env:USERPROFILE\FixAudio.ps1 on $env:COMPUTERNAME for $env:USERNAME") }
@@ -400,6 +452,14 @@ try {
         $provider = @($snapshot.Checks | Where-Object { $_.Name -eq 'Spatial app' })[0]
         Assert-True ($provider.State -eq 'Attention') 'A missing selected provider was reported as available.'
     }
+    Test-Case 'A fresh installation does not create an empty backup folder' {
+        Reset-Deployment
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $script:destination
+        $script:taskState = $null
+        $result = Publish-FixAudio -Destination $script:destination
+        Assert-True (-not $result.Backup) 'Fresh install reported a backup path.'
+        Assert-True (@(Get-ChildItem -LiteralPath $script:caseDir -Force -Filter '.FixAudio-backup-*').Count -eq 0) 'Fresh install created an empty backup directory.'
+    }
     Test-Case 'An unrecognized driver archive is rejected without executing it' {
         Reset-Deployment
         $archive = Join-Path $script:caseDir 'not-the-driver.zip'; 'Invalid archive' | Set-Content -LiteralPath $archive
@@ -408,12 +468,16 @@ try {
 }
 finally {
     # The only recursive deletion is this generated test directory, verified
-    # against the resolved package root before removal.
+    # against the resolved temp root before removal.
     $resolvedRoot = [IO.Path]::GetFullPath($script:testRoot)
-    $allowedRoot = [IO.Path]::GetFullPath($packageRoot).TrimEnd('\') + '\'
+    $allowedRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
     if ($resolvedRoot.StartsWith($allowedRoot, [StringComparison]::OrdinalIgnoreCase) -and
         [IO.Path]::GetFileName($resolvedRoot) -like '.FixAudio-regression-*') {
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
     }
+}
+if ($script:failed.Count -gt 0) {
+    Write-Host "$script:passed passed, $($script:failed.Count) failed under PowerShell $($PSVersionTable.PSVersion)."
+    exit 1
 }
 Write-Host "$script:passed regression cases passed under PowerShell $($PSVersionTable.PSVersion)."

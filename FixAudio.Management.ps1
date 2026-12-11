@@ -12,7 +12,7 @@ function New-FixAudioTaskXml {
         $extra += "<SessionStateChangeTrigger id=`"FixAudio.Unlock`"><Enabled>true</Enabled><UserId>$user</UserId><Delay>PT10S</Delay><StateChange>SessionUnlock</StateChange></SessionStateChangeTrigger>"
     }
     if ($Settings.RepairOnResume) {
-        $subscription = [Security.SecurityElement]::Escape("<QueryList><Query Id=`"0`" Path=`"System`"><Select Path=`"System`">*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select></Query></QueryList>")
+        $subscription = [Security.SecurityElement]::Escape("<QueryList><Query Id=`"0`" Path=`"System`"><Select Path=`"System`">*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select><Select Path=`"System`">*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=507]]</Select></Query></QueryList>")
         $extra += "<EventTrigger id=`"FixAudio.Resume`"><Enabled>true</Enabled><Subscription>$subscription</Subscription><Delay>PT10S</Delay></EventTrigger>"
     }
     return @"
@@ -60,8 +60,11 @@ function Get-FixAudioBackups {
         Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-Path -LiteralPath (Join-Path $_.FullName 'FixAudio.ps1') -PathType Leaf) } |
         Sort-Object CreationTimeUtc -Descending | ForEach-Object {
             $version = 'Legacy'
-            $text = Get-Content -LiteralPath (Join-Path $_.FullName 'FixAudio.ps1') -Raw -ErrorAction Stop
-            if ($text -match '(?m)^\$ScriptVersion\s*=\s*''([^'']+)''') { $version = $Matches[1] }
+            try {
+                $text = Get-Content -LiteralPath (Join-Path $_.FullName 'FixAudio.ps1') -Raw -ErrorAction Stop
+                if ($text -match '(?m)^\$ScriptVersion\s*=\s*''([^'']+)''') { $version = $Matches[1] }
+            }
+            catch { $version = 'Unreadable' }
             [pscustomobject]@{ Path = $_.FullName; Name = $_.Name; Version = $version; Created = $_.CreationTime.ToString('yyyy-MM-dd HH:mm:ss'); HasChecksums = (Test-Path -LiteralPath (Join-Path $_.FullName 'backup-manifest.json')) }
         }
 }
@@ -83,6 +86,22 @@ function Assert-BackupPath {
 
 function Remove-OldFixAudioBackups {
     param([string]$Destination, [int]$Keep = 3)
+    $parent = Split-Path -Parent $Destination
+    if (Test-Path -LiteralPath $parent) {
+        try {
+            $emptyBackups = @(Get-ChildItem -LiteralPath $parent -Directory -Force -Filter '.FixAudio-backup-*' -ErrorAction Stop |
+                Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-Path -LiteralPath (Join-Path $_.FullName 'FixAudio.ps1') -PathType Leaf) })
+            foreach ($empty in $emptyBackups) {
+                try {
+                    $path = Assert-BackupPath $Destination $empty.FullName
+                    Get-ChildItem -LiteralPath $path -Force | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
+                    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                }
+                catch { Write-Warning "Empty backup cleanup skipped: $_" }
+            }
+        }
+        catch { Write-Warning "Could not list empty backups for cleanup: $_" }
+    }
     try { $oldBackups = @(Get-FixAudioBackups $Destination | Select-Object -Skip $Keep) }
     catch { Write-Warning "Could not list backups for cleanup: $_"; return }
     foreach ($backup in $oldBackups) {
@@ -96,11 +115,29 @@ function Remove-OldFixAudioBackups {
     }
 }
 
+function Test-FixAudioRunning {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $mutex = $null
+    try {
+        if (-not [Threading.Mutex]::TryOpenExisting("Local\FixAudio-$sid", [ref]$mutex)) { return $false }
+        try {
+            if ($mutex.WaitOne(0)) { $mutex.ReleaseMutex(); return $false }
+            return $true
+        }
+        catch [Threading.AbandonedMutexException] {
+            $mutex.ReleaseMutex()
+            return $false
+        }
+    }
+    catch { return $false }
+    finally { if ($mutex) { $mutex.Dispose() } }
+}
+
 function Assert-MaintenanceTask {
     $task = Get-FixAudioTask
     if (-not $task) { throw 'FixAudio is not installed.' }
     if ((Get-TaskOwnerSid $task) -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'This task belongs to a different Windows account.' }
-    if ($task.State -eq 'Running') { throw 'FixAudio is running. Wait for it to finish first.' }
+    if ($task.State -eq 'Running' -or (Test-FixAudioRunning)) { throw 'FixAudio is running. Wait for it to finish first.' }
     Get-TaskScriptPath $task | Out-Null
     return $task
 }
@@ -146,9 +183,14 @@ function Restore-FixAudioBackup {
     $dest = Get-TaskScriptPath $task
     $backup = Assert-BackupPath $dest $BackupPath
     $source = Join-Path $backup 'FixAudio.ps1'
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw 'The backup script is missing or contains syntax errors.' }
     $tokens = $null; $errors = $null
     [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$errors) | Out-Null
-    if ($errors.Count -or -not (Test-Path -LiteralPath $source -PathType Leaf)) { throw 'The backup script is missing or contains syntax errors.' }
+    if ($errors.Count) { throw 'The backup script is missing or contains syntax errors.' }
+    $backupConfig = Join-Path $backup 'FixAudio.config.json'
+    if (Test-Path -LiteralPath $backupConfig -PathType Leaf) {
+        Test-Settings (Get-Content -LiteralPath $backupConfig -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+    }
     $manifestPath = Join-Path $backup 'backup-manifest.json'
     if (Test-Path -LiteralPath $manifestPath) {
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -168,13 +210,19 @@ function Restore-FixAudioBackup {
     $ns = New-Object Xml.XmlNamespaceManager($xml.NameTable); $ns.AddNamespace('t', $xml.DocumentElement.NamespaceURI)
     $exec = $xml.SelectNodes('/t:Task/t:Actions/*', $ns)
     $owner = $xml.SelectSingleNode('/t:Task/t:Principals/t:Principal/t:UserId', $ns)
+    if ($exec.Count -ne 1 -or -not $owner) { throw 'Backup task does not match this installation and user.' }
     $record = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = $exec[0].Command; Arguments = $exec[0].Arguments }); Principal = [pscustomobject]@{ UserId = $owner.InnerText } }
-    if ($exec.Count -ne 1 -or (Get-TaskScriptPath $record) -ine $dest -or (Get-TaskOwnerSid $record) -ne (Get-TaskOwnerSid $task)) { throw 'Backup task does not match this installation and user.' }
+    if ((Get-TaskScriptPath $record) -ine $dest -or (Get-TaskOwnerSid $record) -ne (Get-TaskOwnerSid $task)) { throw 'Backup task does not match this installation and user.' }
     $currentXml = Export-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
     Assert-TaskWritable $currentXml
     $undo = Save-InstallationSnapshot $dest $currentXml
     try { Apply-InstallationSnapshot $dest $backup }
-    catch { $failure = $_; Apply-InstallationSnapshot $dest $undo; throw "Restore failed; the current installation was recovered: $failure" }
+    catch {
+        $failure = $_
+        try { Apply-InstallationSnapshot $dest $undo }
+        catch { throw "Restore failed ($failure) and rollback also failed ($($_.Exception.Message)). Manual recovery backup: $undo" }
+        throw "Restore failed; the current installation was recovered: $failure"
+    }
     Remove-OldFixAudioBackups $dest
     return [pscustomobject]@{ Message = 'Previous installation restored. Current audio routing was not changed.'; Backup = $undo }
 }
@@ -191,8 +239,18 @@ function Uninstall-FixAudio {
         foreach ($file in @($dest, (Join-Path (Split-Path -Parent $dest) 'FixAudio.config.json'))) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction Stop }
         }
+        try {
+            $runState = Join-Path $env:LOCALAPPDATA 'FixAudio\last-run.json'
+            if (Test-Path -LiteralPath $runState -PathType Leaf) { Remove-Item -LiteralPath $runState -Force -ErrorAction SilentlyContinue }
+        }
+        catch {}
     }
-    catch { $failure = $_; Apply-InstallationSnapshot $dest $backup; throw "Uninstall failed; installation restored: $failure" }
+    catch {
+        $failure = $_
+        try { Apply-InstallationSnapshot $dest $backup }
+        catch { throw "Uninstall failed ($failure) and rollback also failed ($($_.Exception.Message)). Manual recovery backup: $backup" }
+        throw "Uninstall failed; installation restored: $failure"
+    }
     return [pscustomobject]@{ Message = 'FixAudio script and scheduled task removed. Drivers, spatial apps, logs, backups, and Windows routing were retained.'; Backup = $backup }
 }
 
@@ -206,7 +264,8 @@ function Get-ControlSnapshot {
             $dest = Get-TaskScriptPath $task
             $settings = Get-InstallSettings $dest
             if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $dest) 'FixAudio.config.json'))) { $taskProblems += 'Saved options are missing; update to restore them' }
-            $taskInfo = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
+            try { $taskInfo = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath '\' -ErrorAction Stop }
+            catch { $taskProblems += "Could not read task run history: $($_.Exception.Message)" }
             if ((Get-TaskOwnerSid $task) -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { $taskProblems += 'Task belongs to another user' }
             if ([string]$task.Principal.RunLevel -notin @('Limited', '0')) { $taskProblems += 'Task still runs elevated' }
             if ($task.Settings.ExecutionTimeLimit -ne 'PT6M') { $taskProblems += 'Task time limit needs updating' }
@@ -267,22 +326,24 @@ function Get-ControlSnapshot {
     catch { $checks.Add([pscustomobject]@{ Name = 'Spatial app'; State = 'Attention'; Detail = 'Could not inspect Store apps' }) }
     $lastRepair = $null
     $runState = Join-Path $env:LOCALAPPDATA 'FixAudio\last-run.json'
-    if (Test-Path -LiteralPath $runState) { try { $lastRepair = Get-Content -LiteralPath $runState -Raw | ConvertFrom-Json } catch {} }
+    try { if (Test-Path -LiteralPath $runState) { $lastRepair = Get-Content -LiteralPath $runState -Raw | ConvertFrom-Json } } catch {}
     $lastRun = if ($taskInfo -and $taskInfo.LastRunTime.Year -gt 2000) { $taskInfo.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Not recorded' }
     $lastResult = if ($taskInfo) { '{0} (0x{0:X})' -f [long]$taskInfo.LastTaskResult } else { 'Not recorded' }
     $lastLog = @()
     $logPath = Join-Path $env:USERPROFILE 'FixAudio.log'
     # PowerShell 5.1 attaches provider metadata to Get-Content strings. Keep
     # plain .NET strings here so JSON never walks PSDrive/provider objects.
-    if (Test-Path -LiteralPath $logPath) {
-        try { $lastLog = @([IO.File]::ReadAllLines($logPath) | Select-Object -Last 35) }
-        catch { $lastLog = @('The log could not be read; another process may be writing it.') }
+    try {
+        if (Test-Path -LiteralPath $logPath) { $lastLog = @([IO.File]::ReadAllLines($logPath) | Select-Object -Last 35) }
     }
+    catch { $lastLog = @('The log could not be read; another process may be writing it.') }
+    $backups = @()
+    if ($dest) { try { $backups = @(Get-FixAudioBackups $dest) } catch {} }
     return [pscustomobject]@{
         Version = $PackageVersion; InstalledVersion = $installedVersion; InstalledScript = $dest; TaskState = $taskState
         Settings = $settings; Checks = @($checks.ToArray()); Playback = if ($playback) { $playback.Name } else { 'Unavailable' }
         Communications = if ($comms) { $comms.Name } else { 'Unavailable' }; LastTaskRun = $lastRun; LastTaskResult = $lastResult
-        LastRepair = $lastRepair; Backups = if ($dest) { @(Get-FixAudioBackups $dest) } else { @() }; Log = $lastLog
+        LastRepair = $lastRepair; Backups = $backups; Log = $lastLog
         ManualChecks = 'Listen destination, headset output, and active spatial format require manual confirmation.'
     }
 }
@@ -294,8 +355,12 @@ function Get-DiagnosticReport {
     if ($Snapshot.LastRepair) { $lines += "Latest repair: $($Snapshot.LastRepair.CompletedUtc); exit $($Snapshot.LastRepair.ExitCode); automatic=$($Snapshot.LastRepair.Automatic)" }
     $lines += @('', $Snapshot.ManualChecks, '', 'Recent log:') + @($Snapshot.Log)
     $text = $lines -join "`r`n"
-    foreach ($replacement in @(@($env:USERPROFILE, '<USERPROFILE>'), @($env:COMPUTERNAME, '<COMPUTER>'), @($env:USERNAME, '<USER>'))) {
-        if ($replacement[0]) { $text = [regex]::Replace($text, [regex]::Escape($replacement[0]), $replacement[1], [Text.RegularExpressions.RegexOptions]::IgnoreCase) }
+    foreach ($replacement in @(@($env:USERPROFILE, '<USERPROFILE>', $false), @($env:COMPUTERNAME, '<COMPUTER>', $false), @($env:USERNAME, '<USER>', $true))) {
+        if ($replacement[0]) {
+            $pattern = [regex]::Escape($replacement[0])
+            if ($replacement[2]) { $pattern = "(?<!\w)$pattern(?!\w)" }
+            $text = [regex]::Replace($text, $pattern, $replacement[1], [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        }
     }
     return $text
 }
@@ -310,14 +375,29 @@ function Test-DriverArchive {
 
 function Install-VerifiedVBCable {
     if (-not (Test-Admin)) { throw 'Installing the VB-CABLE driver requires administrator rights.' }
-    $root = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
+        throw 'Automatic VB-CABLE installation only supports 64-bit x64 Windows. Download the appropriate installer manually from VB-Audio.'
+    }
+    $root = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'Temp')).TrimEnd('\')
     $directory = Join-Path $root ('FixAudio-driver-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
     try {
         $archive = Join-Path $directory 'driver.zip'
         Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip' -OutFile $archive -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
         Test-DriverArchive $archive
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $extracted = Join-Path $directory 'extracted'
+        $extractedFull = [IO.Path]::GetFullPath($extracted).TrimEnd('\') + '\'
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            foreach ($entry in $zip.Entries) {
+                $entryDest = [IO.Path]::GetFullPath((Join-Path $extracted $entry.FullName))
+                if (-not $entryDest.StartsWith($extractedFull, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Driver archive contains an unsafe path: $($entry.FullName)"
+                }
+            }
+        }
+        finally { $zip.Dispose() }
         Expand-Archive -LiteralPath $archive -DestinationPath $extracted -ErrorAction Stop
         $installers = @(Get-ChildItem -LiteralPath $extracted -Recurse -Filter 'VBCABLE_Setup_x64.exe' -File)
         if ($installers.Count -ne 1) { throw 'Expected one VB-CABLE x64 installer.' }
@@ -350,7 +430,9 @@ function Invoke-ControlOperation {
             $task = Get-FixAudioTask
             if (-not $task) { throw 'Install FixAudio first.' }
             if ((Get-TaskOwnerSid $task) -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'This task belongs to another user.' }
+            if ($task.State -eq 'Running' -or (Test-FixAudioRunning)) { throw 'FixAudio is running. Wait for it to finish first.' }
             $scriptPath = Get-TaskScriptPath $task
+            if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Installed script is missing. Reinstall or update FixAudio first.' }
             $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptPath + '"'
             $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $args -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
             if ($process.ExitCode -ne 0) { throw 'Repair finished with failed checks. See the log and Setup guide.' }

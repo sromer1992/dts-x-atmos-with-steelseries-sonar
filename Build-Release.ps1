@@ -6,6 +6,12 @@ if (-not $OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot 'dist' }
 $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'FixAudio.ps1') -Raw
 if ($source -notmatch '(?m)^\$ScriptVersion\s*=\s*''([0-9]+\.[0-9]+\.[0-9]+)''') { throw 'Cannot read the runtime version.' }
 $version = $Matches[1]
+$coreSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'FixAudio.Core.ps1') -Raw
+if ($coreSource -notmatch '(?m)^\$PackageVersion\s*=\s*''([0-9]+\.[0-9]+\.[0-9]+)''') { throw 'Cannot read the package version from FixAudio.Core.ps1.' }
+if ($Matches[1] -ne $version) { throw "Version mismatch: FixAudio.ps1 is $version but FixAudio.Core.ps1 is $($Matches[1])." }
+$changelogSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'CHANGELOG.md') -Raw
+if ($changelogSource -notmatch '(?m)^##\s+\[?v?([0-9]+\.[0-9]+\.[0-9]+)\]?') { throw 'Cannot read the latest version from CHANGELOG.md.' }
+if ($Matches[1] -ne $version) { throw "Version mismatch: FixAudio.ps1 is $version but latest CHANGELOG.md entry is $($Matches[1])." }
 $required = @('Setup.bat', 'Setup.ps1', 'FixAudio.ps1', 'FixAudio.Core.ps1', 'FixAudio.Management.ps1', 'FixAudio.UI.ps1', 'FixAudio.config.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'Build-Release.ps1', 'tests\Regression.Tests.ps1', 'tests\UI.Worker.Tests.ps1')
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $output -Force | Out-Null
@@ -52,7 +58,21 @@ try {
             try { $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
             finally { $stream.Dispose() }
             if ($actual -ne $manifest[$relative]) { throw "Package checksum mismatch: $relative" }
+            if ($relative -eq 'FixAudio.config.json') {
+                $reader = New-Object IO.StreamReader($entry.Open())
+                try { $configJson = $reader.ReadToEnd() | ConvertFrom-Json }
+                finally { $reader.Dispose() }
+                if ($null -eq $configJson -or $configJson.SetCommunications -isnot [bool] -or $configJson.SpatialApp -notin @('Auto', 'DTS', 'Dolby', 'None')) {
+                    throw 'Packaged FixAudio.config.json is invalid.'
+                }
+            }
         }
+        $manifestEntry = $zip.GetEntry('FixAudio/release-manifest.json')
+        if (-not $manifestEntry) { throw 'Package entry is missing: release-manifest.json' }
+        $reader = New-Object IO.StreamReader($manifestEntry.Open())
+        try { $parsedManifest = $reader.ReadToEnd() | ConvertFrom-Json }
+        finally { $reader.Dispose() }
+        if ($parsedManifest.Version -ne $version) { throw "Packaged release-manifest.json version mismatch: $($parsedManifest.Version)" }
     }
     finally { $sha.Dispose(); $zip.Dispose() }
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash

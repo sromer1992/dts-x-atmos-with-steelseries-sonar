@@ -9,13 +9,13 @@ for usage instructions.
 ## Current project state
 
 - Local package and installed runtime version: **1.2.0**.
-- Tracked repository: `C:\Users\Sean\Audio Script\FixAudio Setup\`.
-- The parent `C:\Users\Sean\Audio Script\` is the workspace, not the Git repository.
+- Tracked repository: `<repo>`.
+- The parent workspace directory is not the Git repository.
 - Configured remote: https://github.com/sromer1992/dts-x-atmos-with-steelseries-sonar.git.
-- Live login script: `C:\Users\Sean\Documents\FixAudio.ps1`.
-- Installed preferences: `C:\Users\Sean\Documents\FixAudio.config.json`.
+- Live login script: `%USERPROFILE%\Documents\FixAudio.ps1`.
+- Installed preferences: `%USERPROFILE%\Documents\FixAudio.config.json`.
 - Scheduled task: **FixAudio**, targeting the Documents copy.
-- Runtime log: `C:\Users\Sean\FixAudio.log`.
+- Runtime log: `%USERPROFILE%\FixAudio.log`.
 - Completed repair metadata: `%LOCALAPPDATA%\FixAudio\last-run.json`.
 - Dashboard entry point: `Setup.bat` in the repository/package folder.
 
@@ -100,8 +100,8 @@ on this installation. Current audio routing was preserved during deployment.
   checks passed, with zero required failures.
 - The deployed task uses `-NoProfile -NonInteractive`, runs without elevation,
   ignores overlapping task starts, has a six-minute limit, and uses `-Automatic`.
-- Deployment backup: `C:\Users\Sean\Documents\.FixAudio-backup-20261017-024818-cdadca`.
-- Validation records and UI previews are in `C:\Users\Sean\Audio Script\validation\`.
+- Deployment backup: `%USERPROFILE%\Documents\.FixAudio-backup-20261017-024818-cdadca`.
+- Validation records and UI previews are in `<workspace>\validation\`.
 
 The local shareable package is `dist\FixAudio-1.2.0.zip`. Its 13 packaged files
 were checked against the included manifest. ZIP SHA256:
@@ -135,7 +135,7 @@ GitHub CI run, push, or release publication was performed as part of this work.
 - Added unattended task flags, least-privilege execution, and a six-minute limit.
 - Passed the original 20 regression cases and installed read-only checks.
 - Updated the live Documents copy while preserving audio routing and preferences.
-- Deployment backup: `C:\Users\Sean\Documents\.FixAudio-backup-20261017-020533-eb97fa`.
+- Deployment backup: `%USERPROFILE%\Documents\.FixAudio-backup-20261017-020533-eb97fa`.
 
 ## Earlier committed history
 
@@ -161,7 +161,7 @@ At the time of this entry, `0f2e645` is still the latest local commit. The
   an audible end-to-end repair run.
 - No VB-CABLE driver installer was executed during this development session;
   the official archive and signatures were inspected.
-- SoundVolumeView under `C:\Users\Sean\Documents\soundvolumeview-x64\` remains
+- SoundVolumeView under `%USERPROFILE%\Documents\soundvolumeview-x64\` remains
   a historical troubleshooting tool; the runtime does not depend on it.
 - The old `%APPDATA%\FixAudio-setup-state.txt` manual-step marker was absent
   during the initial review. The current dashboard does not rely on that marker.

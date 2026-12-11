@@ -30,8 +30,15 @@ if ($Operation) {
     }
     catch {
         $exitCode = 1
-        $message = $_.Exception.Message
-        $result = [pscustomobject]@{ Success = $false; Data = $null; Error = $message; NeedsElevation = ($message -match 'Access is denied|0x80070005|UnauthorizedAccess|administrator rights') }
+        $ex = $_.Exception
+        $message = $ex.Message
+        $isAccessDenied = ($ex -is [UnauthorizedAccessException]) -or
+            ($ex.HResult -eq -2147024891) -or
+            ($ex.InnerException -and ($ex.InnerException -is [UnauthorizedAccessException] -or $ex.InnerException.HResult -eq -2147024891)) -or
+            ($_.CategoryInfo -and $_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::PermissionDenied) -or
+            ($_.FullyQualifiedErrorId -match 'PermissionDenied|UnauthorizedAccess') -or
+            ($message -match 'Access is denied|0x80070005|UnauthorizedAccess|administrator rights')
+        $result = [pscustomobject]@{ Success = $false; Data = $null; Error = $message; NeedsElevation = [bool]$isAccessDenied }
     }
     if ($ResultPath) {
         $temporary = $ResultPath + '.tmp'
