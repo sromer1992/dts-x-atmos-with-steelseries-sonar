@@ -10,7 +10,7 @@ param(
     [string]$LogPath = "$env:USERPROFILE\FixAudio.log"
 )
 
-$ScriptVersion = '1.2.1'
+$ScriptVersion = '1.2.2'
 $AudioModuleVersion = '3.1.0.2'
 $PlaybackDeviceName = 'CABLE Input'
 $ListenSourceName = 'CABLE Output'
@@ -20,7 +20,6 @@ $SetCommunications = $false
 $SpatialAppPreference = 'Auto'
 $MaxWaitSeconds = 120
 $PollIntervalSeconds = 3
-$DevicePollSeconds = 30
 $RetryDelaySeconds = 20
 $RetryCount = 6
 $LogFile = $LogPath
@@ -57,7 +56,7 @@ function Write-Log {
 function Read-Configuration {
     if (-not (Test-Path -LiteralPath $ConfigPath)) { return }
     $config = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    if ($null -eq $config -or $config.SetCommunications -isnot [bool] -or
+    if ($null -eq $config -or $config.SetCommunications -isnot [bool] -or $config.SpatialApp -isnot [string] -or
         $config.SpatialApp -notin @('Auto', 'DTS', 'Dolby', 'None')) {
         throw "Invalid settings in '$ConfigPath'. Expected SetCommunications (true/false) and SpatialApp (Auto/DTS/Dolby/None)."
     }
@@ -82,51 +81,51 @@ function Test-EndpointName {
     return ($Name -ieq $Expected -or $Name.StartsWith($Expected + ' (', [StringComparison]::OrdinalIgnoreCase))
 }
 
-function Get-TargetDevice {
-    $targets = @(Get-AudioDevice -List -ErrorAction Stop | Where-Object {
-        $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $PlaybackDeviceName)
-    })
-    if ($targets.Count -gt 1) { throw "Multiple playback endpoints match '$PlaybackDeviceName'. Rename or disable duplicates before running FixAudio." }
-    if ($targets.Count -eq 1) { return $targets[0] }
-    return $null
+function Get-AudioRoute {
+    # A reconnect can change IDs or introduce a second match between watch passes.
+    $devices = @(Get-AudioDevice -List -ErrorAction Stop)
+    $target = $null
+    $problems = @()
+    foreach ($endpoint in @(
+        @{ Type = 'Playback'; Name = $PlaybackDeviceName },
+        @{ Type = 'Recording'; Name = $ListenSourceName },
+        @{ Type = 'Playback'; Name = $SonarPlaybackDeviceName }
+    )) {
+        $found = @($devices | Where-Object {
+            $_.Type -eq $endpoint.Type -and (Test-EndpointName $_.Name $endpoint.Name)
+        })
+        if ($found.Count -gt 1) {
+            $problems += "Multiple $($endpoint.Type) endpoints match '$($endpoint.Name)'. Rename or disable duplicates."
+        }
+        elseif ($found.Count -eq 0 -or -not $found[0].ID) {
+            $problems += "Required endpoint '$($endpoint.Name)' is missing or disabled."
+        }
+        elseif ($endpoint.Name -eq $PlaybackDeviceName) { $target = $found[0] }
+    }
+    return [pscustomobject]@{ Target = $target; Problems = $problems }
 }
 
 function Wait-ForSonar {
     Write-Log "Waiting for CABLE and Sonar audio endpoints (max ${MaxWaitSeconds}s)..."
-    for ($elapsed = 0; $elapsed -lt $MaxWaitSeconds; $elapsed += $PollIntervalSeconds) {
+    for ($elapsed = 0; $elapsed -le $MaxWaitSeconds; $elapsed += $PollIntervalSeconds) {
         try {
-            $devices = @(Get-AudioDevice -List -ErrorAction Stop)
-            $cable = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $PlaybackDeviceName) })
-            $bridge = @($devices | Where-Object { $_.Type -eq 'Recording' -and (Test-EndpointName $_.Name $ListenSourceName) })
-            $sonar = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $SonarPlaybackDeviceName) })
-            if ($cable.Count -gt 0 -and $bridge.Count -gt 0 -and $sonar.Count -gt 0) { return }
+            $route = Get-AudioRoute
+            if (-not $route.Problems.Count) { return $route.Target }
+            $reason = $route.Problems -join ' '
         }
         catch {
-            Write-Log "Audio device query failed while waiting for endpoints (retrying): $_" 'WARN'
+            $reason = "Audio device query failed while waiting for endpoints: $_"
+            Write-Log $reason 'WARN'
         }
+        if ($elapsed + $PollIntervalSeconds -gt $MaxWaitSeconds) { break }
         Start-Sleep -Seconds $PollIntervalSeconds
     }
-    Write-Log 'Required endpoints did not all become ready. Attempting repair; final checks will identify missing endpoints.' 'WARN'
-}
-
-function Wait-ForDevice {
-    Write-Log "Waiting for '$PlaybackDeviceName' (max ${DevicePollSeconds}s)..."
-    for ($elapsed = 0; $elapsed -lt $DevicePollSeconds; $elapsed += 2) {
-        try {
-            $device = Get-TargetDevice
-            if ($device) { return $device }
-        }
-        catch {
-            if ($_.Exception.Message -like 'Multiple playback endpoints match*') { throw }
-            Write-Log "Audio device query failed while waiting for '$PlaybackDeviceName' (retrying): $_" 'WARN'
-        }
-        Start-Sleep -Seconds 2
-    }
-    throw "Playback endpoint '$PlaybackDeviceName' is unavailable. Check the VB-CABLE installation."
+    Write-Log "Defaults left unchanged. $reason" 'ERROR'
 }
 
 function Test-DefaultDevices {
     param($Target)
+    if (-not $Target.ID) { return $false }
     $playback = Get-AudioDevice -Playback -ErrorAction Stop
     $playbackOK = $playback -and $playback.ID -eq $Target.ID
     $commsOK = $true
@@ -157,18 +156,24 @@ function Set-DefaultDevice {
 }
 
 function Watch-DefaultDevices {
-    param($Target)
     Write-Log "Watching requested playback/communications defaults for $($RetryCount * $RetryDelaySeconds)s..."
     $nudgedAfterReclaim = $false
     for ($i = 1; $i -le $RetryCount; $i++) {
         Start-Sleep -Seconds $RetryDelaySeconds
         try {
-            if (Test-DefaultDevices $Target) {
+            $route = Get-AudioRoute
+            if ($route.Problems.Count) {
+                Write-Log "Watch pass ${i}/${RetryCount}: no changes. $($route.Problems -join ' ')" 'WARN'
+                continue
+            }
+            if (Test-DefaultDevices $route.Target) {
                 Write-Log "Watch pass ${i}/${RetryCount}: requested defaults are unchanged."
+                # The first setter may have succeeded even if its readback failed.
+                Invoke-SpatialAppOnce
             }
             else {
                 Write-Log "Watch pass ${i}/${RetryCount}: a requested default changed; reclaiming it." 'WARN'
-                if (Set-DefaultDevice $Target) {
+                if (Set-DefaultDevice $route.Target) {
                     if (-not $script:SpatialAppHandled -or -not $nudgedAfterReclaim) {
                         Invoke-SpatialAppOnce -Force
                         $nudgedAfterReclaim = $true
@@ -192,8 +197,8 @@ function Test-RecoveryCooldown {
     if (-not (Test-Path -LiteralPath $RunStatePath)) { return $false }
     try {
         $last = Get-Content -LiteralPath $RunStatePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if ($last.ExitCode -ne 0) { return $false }
-        if (-not [bool]$last.Automatic) { return $false }
+        if ($last.ExitCode -isnot [int] -and $last.ExitCode -isnot [long]) { return $false }
+        if ($last.ExitCode -ne 0 -or $last.Automatic -isnot [bool] -or -not $last.Automatic) { return $false }
         $completed = if ($last.CompletedUtc -is [DateTime]) { $last.CompletedUtc.ToUniversalTime() }
             else { [DateTime]::Parse([string]$last.CompletedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }
         $age = ([DateTime]::UtcNow - $completed).TotalSeconds
@@ -346,22 +351,23 @@ function Close-SpatialAppWindow {
         Write-Log "$Title window did not appear within 20s; nothing to close."
         return
     }
-    Start-Sleep -Seconds 2
-    $handles = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
-    foreach ($handle in $handles) { [void][FixAudio.AppWindow]::PostMessage($handle, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero) }
-    # Give the window a moment to disappear, retry the graceful close once if it lingers, and re-check.
-    Start-Sleep -Seconds 2
-    $remaining = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
-    if ($remaining.Count -gt 0) {
-        foreach ($handle in $remaining) { [void][FixAudio.AppWindow]::PostMessage($handle, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero) }
-        Start-Sleep -Seconds 2
-        $remaining = @(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern)
+    if ($handles.Count -ne 1) {
+        Write-Log "Multiple $Title windows found. Leaving them open." 'WARN'
+        return
     }
-    if ($remaining.Count -gt 0) {
+    $launched = $handles[0]
+    # Do not close another window opened by the user during the settle delay or retry.
+    Start-Sleep -Seconds 2
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if (@(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern) -notcontains $launched) { break }
+        [void][FixAudio.AppWindow]::PostMessage($launched, $wmClose, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+        Start-Sleep -Seconds 2
+    }
+    if (@(Get-SpatialWindowHandle -Title $Title -ProcessPattern $ProcessPattern) -contains $launched) {
         Write-Log "$Title did not close its window on request; close it manually if it stays open." 'WARN'
     }
     else {
-        Write-Log "$Title window closed; its spatial processing stays registered with Windows."
+        Write-Log "$Title window closed. Spatial format remains unverified."
     }
 }
 
@@ -369,20 +375,20 @@ function Start-SpatialApp {
     try {
         $app = Get-SpatialAppSelection
         if (-not $app) { return }
+        $manifest = Get-AppxPackageManifest -Package $app.Package.PackageFullName -ErrorAction Stop
+        $application = @($manifest.Package.Applications.Application)[0]
+        $appId = $application.Id
+        if (-not $appId) { throw 'The package has no launchable application ID.' }
+        if ($application.Executable) { $app.Proc = [IO.Path]::GetFileNameWithoutExtension($application.Executable) }
         $activeProcesses = @(Get-Process -Name $app.Proc -ErrorAction SilentlyContinue | Where-Object { Test-ProcessActive $_ })
-        if ($activeProcesses.Count -gt 0) {
+        if ($activeProcesses.Count -gt 0 -or @(Get-SpatialWindowHandle -Title $app.Label -ProcessPattern $app.Proc).Count) {
             Write-Log "$($app.Label) is already running. Spatial format remains unverified."
             return
         }
-        $manifest = Get-AppxPackageManifest -Package $app.Package.PackageFullName -ErrorAction Stop
-        $appId = @($manifest.Package.Applications.Application)[0].Id
-        if (-not $appId) { throw 'The package has no launchable application ID.' }
         $aumid = "$($app.Package.PackageFamilyName)!$appId"
         Start-Process -FilePath "shell:AppsFolder\$aumid" -ErrorAction Stop
         Write-Log "$($app.Label) launch requested. This does not verify or select the Windows spatial format."
-        # Nudging the app registers its spatial processing with Windows; its window does not need
-        # to stay open. Close it by hosted child PID / title (see Close-SpatialAppWindow) -- closing
-        # by the app's own process handle fails for these UWP apps because their window lives on another process.
+        # The UWP window can be hosted by a different process.
         try { Close-SpatialAppWindow -Title $app.Label -ProcessPattern $app.Proc }
         catch { Write-Log "Could not close the $($app.Label) window automatically: $_" 'WARN' }
     }
@@ -390,24 +396,15 @@ function Start-SpatialApp {
 }
 
 function Invoke-FinalChecks {
-    param($Target)
-    $fail = 0
     Write-Log 'Running final checks...'
-    if (-not $Target) { $Target = Get-TargetDevice }
-    if ($Target -and (Test-DefaultDevices $Target)) {
+    $route = Get-AudioRoute
+    $fail = $route.Problems.Count
+    foreach ($problem in $route.Problems) { Write-Log $problem 'ERROR' }
+    if (-not $fail) { Write-Log 'CABLE Input, CABLE Output and Sonar Gaming are present and unambiguous.' 'SUCCESS' }
+    if (Test-DefaultDevices $route.Target) {
         Write-Log 'Requested Windows defaults match CABLE Input.' 'SUCCESS'
     }
     else { Write-Log 'One or more requested Windows defaults do not match CABLE Input.' 'ERROR'; $fail++ }
-    $devices = @(Get-AudioDevice -List -ErrorAction Stop)
-    $bridge = @($devices | Where-Object { $_.Type -eq 'Recording' -and (Test-EndpointName $_.Name $ListenSourceName) })
-    $sonar = @($devices | Where-Object { $_.Type -eq 'Playback' -and (Test-EndpointName $_.Name $SonarPlaybackDeviceName) })
-    foreach ($check in @(
-        @{ Found = $bridge.Count -gt 0; Name = $ListenSourceName },
-        @{ Found = $sonar.Count -gt 0; Name = $SonarPlaybackDeviceName }
-    )) {
-        if ($check.Found) { Write-Log "Required endpoint '$($check.Name)' is present." 'SUCCESS' }
-        else { Write-Log "Required endpoint '$($check.Name)' is missing or disabled." 'ERROR'; $fail++ }
-    }
     if (-not (Get-Process -Name $SonarProcessName -ErrorAction SilentlyContinue)) {
         Write-Log 'GG is not running. Endpoint presence alone does not confirm Sonar is processing audio.' 'WARN'
     }
@@ -441,11 +438,11 @@ function Main {
         if (Invoke-FinalChecks) { return 0 }
         return 1
     }
-    Wait-ForSonar
-    $target = Wait-ForDevice
+    $target = Wait-ForSonar
+    if (-not $target) { return 1 }
     if (Set-DefaultDevice $target) { Invoke-SpatialAppOnce }
-    Watch-DefaultDevices $target
-    if (Invoke-FinalChecks $target) {
+    Watch-DefaultDevices
+    if (Invoke-FinalChecks) {
         Write-Log 'Completed: requested defaults and required endpoints verified. Routing and spatial format still require manual confirmation.' 'SUCCESS'
         return 0
     }
@@ -463,7 +460,10 @@ if ($MyInvocation.InvocationName -ne '.') {
             $mutex = New-Object Threading.Mutex($false, "Local\FixAudio-$sid")
             try { $ownsMutex = $mutex.WaitOne(0) }
             catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
-            if (-not $ownsMutex) { Write-Log 'Another FixAudio repair is already running. Skipping.'; $exitCode = 0 }
+            if (-not $ownsMutex) {
+                Write-Log 'Another FixAudio operation is already running. Skipping.'
+                $exitCode = if ($Automatic) { 0 } else { 2 }
+            }
             elseif ($Automatic -and (Test-RecoveryCooldown)) { Write-Log 'Automatic repair skipped during the two-minute cooldown.'; $exitCode = 0 }
             else { $recordResult = $true; $exitCode = Main }
         }

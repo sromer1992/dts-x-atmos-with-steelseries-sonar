@@ -30,14 +30,8 @@ if ($Operation) {
     }
     catch {
         $exitCode = 1
-        $ex = $_.Exception
-        $message = $ex.Message
-        $isAccessDenied = ($ex -is [UnauthorizedAccessException]) -or
-            ($ex.HResult -eq -2147024891) -or
-            ($ex.InnerException -and ($ex.InnerException -is [UnauthorizedAccessException] -or $ex.InnerException.HResult -eq -2147024891)) -or
-            ($_.CategoryInfo -and $_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::PermissionDenied) -or
-            ($_.FullyQualifiedErrorId -match 'PermissionDenied|UnauthorizedAccess') -or
-            ($message -match 'Access is denied|0x80070005|UnauthorizedAccess|administrator rights')
+        $message = $_.Exception.Message
+        $isAccessDenied = $Operation -notin @('Repair', 'Snapshot') -and (Test-AccessDenied $_)
         $result = [pscustomobject]@{ Success = $false; Data = $null; Error = $message; NeedsElevation = [bool]$isAccessDenied }
     }
     if ($ResultPath) {

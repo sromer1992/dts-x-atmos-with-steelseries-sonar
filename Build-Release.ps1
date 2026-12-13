@@ -35,11 +35,12 @@ try {
     }
     [pscustomobject]@{ Version = $version; Files = $manifest } | ConvertTo-Json -Depth 4 |
         Set-Content -LiteralPath (Join-Path $package 'release-manifest.json') -Encoding UTF8
-    $archive = Join-Path $output "FixAudio-$version.zip"
+    # Only publish the staged archive after all checks have passed. A bad build
+    # should leave the last good ZIP and its checksum together.
+    $archive = Join-Path $stage "FixAudio-$version.zip"
     # Explicit entry names avoid Windows PowerShell 5.1's legacy ZIP backslashes.
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
     $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($name in @($required) + @('release-manifest.json')) {
@@ -62,7 +63,9 @@ try {
                 $reader = New-Object IO.StreamReader($entry.Open())
                 try { $configJson = $reader.ReadToEnd() | ConvertFrom-Json }
                 finally { $reader.Dispose() }
-                if ($null -eq $configJson -or $configJson.SetCommunications -isnot [bool] -or $configJson.SpatialApp -notin @('Auto', 'DTS', 'Dolby', 'None')) {
+                if ($null -eq $configJson -or $configJson.SetCommunications -isnot [bool] -or
+                    $configJson.SpatialApp -isnot [string] -or $configJson.SpatialApp -notin @('Auto', 'DTS', 'Dolby', 'None') -or
+                    $configJson.RepairOnUnlock -isnot [bool] -or $configJson.RepairOnResume -isnot [bool]) {
                     throw 'Packaged FixAudio.config.json is invalid.'
                 }
             }
@@ -77,7 +80,20 @@ try {
     finally { $sha.Dispose(); $zip.Dispose() }
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     "$hash  $([IO.Path]::GetFileName($archive))" | Set-Content -LiteralPath ($archive + '.sha256') -Encoding ASCII
-    [pscustomobject]@{ Archive = $archive; SHA256 = $hash; VerifiedFiles = $required.Count }
+    $published = Join-Path $output ([IO.Path]::GetFileName($archive))
+    $previous = Join-Path $stage 'previous.zip'
+    if ([IO.File]::Exists($published)) { [IO.File]::Replace($archive, $published, $previous) }
+    else { [IO.File]::Move($archive, $published) }
+    try {
+        if ([IO.File]::Exists($published + '.sha256')) { [IO.File]::Replace($archive + '.sha256', $published + '.sha256', [NullString]::Value) }
+        else { [IO.File]::Move($archive + '.sha256', $published + '.sha256') }
+    }
+    catch {
+        if ([IO.File]::Exists($previous)) { [IO.File]::Replace($previous, $published, [NullString]::Value) }
+        else { [IO.File]::Move($published, $archive) }
+        throw
+    }
+    [pscustomobject]@{ Archive = $published; SHA256 = $hash; VerifiedFiles = $required.Count }
 }
 finally {
     $resolved = [IO.Path]::GetFullPath($stage)

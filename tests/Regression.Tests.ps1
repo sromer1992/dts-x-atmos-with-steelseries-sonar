@@ -100,13 +100,13 @@ function Reset-Audio {
 Test-Case 'Communications-only drift is repaired during the watch loop' {
     Reset-Audio
     $script:commsID = 'sonar-chat'
-    Watch-DefaultDevices (Get-TargetDevice)
+    Watch-DefaultDevices
     Assert-True ($script:commsID -eq 'cable' -and $script:setCalls -eq 2) 'Communications drift was not repaired exactly once.'
 }
 Test-Case 'Unmanaged communications routing is preserved' {
     Reset-Audio
     $SetCommunications = $false; $script:commsID = 'sonar-chat'
-    Watch-DefaultDevices (Get-TargetDevice)
+    Watch-DefaultDevices
     Assert-True ($script:setCalls -eq 0 -and $script:commsID -eq 'sonar-chat') 'Voice routing was changed while disabled.'
 }
 Test-Case 'A missing bridge source fails final checks' {
@@ -127,21 +127,62 @@ Test-Case 'Correct endpoints pass while routing and spatial format remain unveri
 Test-Case 'Endpoint identity is checked even when friendly names match' {
     Reset-Audio
     $script:playbackID = 'other-cable'
-    Assert-True (-not (Test-DefaultDevices (Get-TargetDevice))) 'Different endpoint ID passed.'
+    Assert-True (-not (Invoke-FinalChecks)) 'Different endpoint ID passed.'
 }
 Test-Case 'Similar endpoint names and duplicate endpoints are not silently selected' {
     Reset-Audio
     $script:devices += [pscustomobject]@{ ID = '16ch'; Type = 'Playback'; Name = 'CABLE Input 16ch (VB-Audio)' }
-    Assert-True ((Get-TargetDevice).ID -eq 'cable') 'Selected a different cable variant.'
+    Assert-True (Invoke-FinalChecks) 'A different cable variant interfered with routing.'
     $script:devices += [pscustomobject]@{ ID = 'duplicate'; Type = 'Playback'; Name = 'CABLE Input (Another driver)' }
-    Assert-Throws { Get-TargetDevice } '*Multiple playback*'
+    Assert-True (-not (Invoke-FinalChecks)) 'Duplicate CABLE inputs passed.'
+}
+Test-Case 'Repair leaves the current output alone when the bridge is missing' {
+    Reset-Audio
+    function Read-Configuration {}
+    $script:playbackID = 'speakers'
+    $script:devices = @($script:devices | Where-Object { $_.ID -ne 'bridge' })
+    Assert-True ((Main) -eq 1) 'Unusable route passed.'
+    Assert-True ($script:setCalls -eq 0 -and $script:appStarts -eq 0) 'Repair switched playback to an incomplete route.'
+}
+Test-Case 'A duplicate Sonar or bridge blocks repair and fails checks' {
+    foreach ($index in @(1, 2)) {
+        Reset-Audio
+        $script:devices += $script:devices[$index]
+        $script:playbackID = 'speakers'
+        Watch-DefaultDevices
+        Assert-True ($script:setCalls -eq 0) 'An ambiguous route was selected.'
+        $script:playbackID = 'cable'
+        Assert-True (-not (Invoke-FinalChecks)) 'Ambiguous route passed final verification.'
+    }
+}
+Test-Case 'The watch loop resolves a replaced CABLE endpoint and ignores a later duplicate' {
+    Reset-Audio
+    $original = $script:devices[0]
+    function Start-Sleep {
+        param($Seconds)
+        if ($Seconds -eq $RetryDelaySeconds) {
+            $script:devices[0] = [pscustomobject]@{ ID = 'reconnected'; Type = 'Playback'; Name = 'CABLE Input' }
+        }
+    }
+    Watch-DefaultDevices
+    Assert-True ($script:playbackID -eq 'reconnected' -and $script:commsID -eq 'reconnected') 'Watch loop used the stale ID.'
+    $script:devices += $original
+    Assert-True (-not (Invoke-FinalChecks)) 'A cached target masked duplicate devices.'
+}
+Test-Case 'A failed first attempt still launches the spatial app once after verification' {
+    Reset-Audio
+    $script:failNextSet = $true
+    $script:launchCount = 0
+    function Start-SpatialApp { $script:launchCount++ }
+    function Read-Configuration {}
+    Assert-True ((Main) -eq 0 -and $script:launchCount -eq 1) 'Verified defaults never triggered the spatial app.'
 }
 Test-Case 'Setter errors and failed readback cannot report success' {
     Reset-Audio
     $script:setFailure = $true
-    Assert-True (-not (Set-DefaultDevice (Get-TargetDevice))) 'Setter error was ignored.'
+    Assert-True (-not (Set-DefaultDevice $script:devices[0])) 'Setter error was ignored.'
     $script:setFailure = $false; $script:ignoreSetter = $true; $script:commsID = 'chat'
-    Assert-True (-not (Set-DefaultDevice (Get-TargetDevice))) 'Failed communications readback was ignored.'
+    Assert-True (-not (Set-DefaultDevice $script:devices[0])) 'Failed communications readback was ignored.'
 }
 Test-Case 'Audio query errors propagate to the failure handler' {
     Reset-Audio; $script:queryFailure = $true
@@ -150,6 +191,28 @@ Test-Case 'Audio query errors propagate to the failure handler' {
 Test-Case 'Both spatial apps require an explicit choice in Auto mode' {
     Reset-Audio; $SpatialAppPreference = 'Auto'
     Assert-True ($null -eq (Get-SpatialAppSelection)) 'Auto silently preferred DTS over Dolby.'
+}
+Test-Case 'An existing spatial window is preserved even if its process appears suspended' {
+    Reset-Audio
+    $SpatialAppPreference = 'DTS'
+    $script:closeCalls = 0
+    $script:windowQuery = $null
+    function Get-Process {
+        [CmdletBinding()]param($Name)
+        [pscustomobject]@{ Threads = @([pscustomobject]@{
+            ThreadState = [Diagnostics.ThreadState]::Wait
+            WaitReason = [Diagnostics.ThreadWaitReason]::Suspended
+        }) }
+    }
+    function Get-AppxPackageManifest {
+        [CmdletBinding()]param($Package)
+        [xml]'<Package><Applications><Application Id="App" Executable="DTSSoundUnbound2.exe"/></Applications></Package>'
+    }
+    function Get-SpatialWindowHandle { param($Title, $ProcessPattern); $script:windowQuery = $ProcessPattern; [IntPtr]3 }
+    function Close-SpatialAppWindow { param($Title, $ProcessPattern); $script:closeCalls++ }
+    Start-SpatialApp
+    Assert-True ($script:windowQuery -eq 'DTSSoundUnbound2') "The installed app executable was not checked. $script:messages"
+    Assert-True ($script:appStarts -eq 0 -and $script:closeCalls -eq 0) 'An existing app window was disturbed.'
 }
 Test-Case 'Explicit Dolby preference and missing-provider behavior' {
     Reset-Audio; $SpatialAppPreference = 'Dolby'
@@ -186,53 +249,48 @@ Test-Case 'A delayed recovery launches the spatial app and allows one post-recla
         $script:sleeps++
         if ($Seconds -gt 1 -and $script:drifts -lt 2) { $script:drifts++; $script:commsID = "chat-$script:drifts" }
     }
-    Watch-DefaultDevices (Get-TargetDevice)
+    Watch-DefaultDevices
     Assert-True ($script:launchCount -eq 2) "Expected exactly one post-reclaim nudge during the watch loop, got $($script:launchCount)."
 }
 Test-Case 'Ready endpoints avoid waiting for the GG frontend' {
     Reset-Audio
     function Get-Process { [CmdletBinding()]param($Name); throw 'Frontend process must not be used for readiness.' }
-    Wait-ForSonar
+    Wait-ForSonar | Out-Null
     Assert-True ($script:sleeps -eq 0) 'Ready endpoints still caused a startup delay.'
 }
 Test-Case 'Endpoint readiness waits for a delayed Sonar endpoint' {
     Reset-Audio
     $script:devices = @($script:devices | Where-Object { $_.ID -ne 'sonar' })
     function Start-Sleep { param($Seconds); $script:sleeps++; $script:devices += [pscustomobject]@{ ID = 'sonar'; Type = 'Playback'; Name = 'SteelSeries Sonar - Gaming' } }
-    Wait-ForSonar
+    Wait-ForSonar | Out-Null
     Assert-True ($script:sleeps -eq 1) 'Readiness did not wait for the delayed endpoint.'
 }
 
 # Real temporary files exercise deployment and rollback; task/module APIs are mocked.
 . $setupPath
+$TaskName = 'FixAudio-test-' + [guid]::NewGuid().ToString('N')
 function Import-Module { [CmdletBinding()]param($Name, $RequiredVersion) }
 function Get-ScheduledTaskInfo { [CmdletBinding()]param($TaskName, $TaskPath); [pscustomobject]@{ LastRunTime = [DateTime]'2026-01-01'; LastTaskResult = 0 } }
-$script:testRoot = Join-Path $env:TEMP ('.FixAudio-regression-' + [guid]::NewGuid().ToString('N'))
+# Keep nested installation and rollback paths short on Windows PowerShell 5.1.
+$script:testRoot = Join-Path $env:TEMP ('.FixAudio-regression-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 New-Item -ItemType Directory -Path $script:testRoot | Out-Null
 $script:userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Initialize-SetupAudioModule { if ($script:failure -eq 'Dependency') { throw 'Simulated dependency failure' } }
 function Get-ScheduledTask { [CmdletBinding()]param($TaskPath); if ($script:taskState) { $script:taskState } }
-function Export-ScheduledTask { [CmdletBinding()]param($TaskName, $TaskPath); '<Task>previous definition</Task>' }
-function New-ScheduledTaskAction { [CmdletBinding()]param($Execute, $Argument); [pscustomobject]@{ Execute = $Execute; Arguments = $Argument } }
-function New-ScheduledTaskSettingsSet {
-    [CmdletBinding()]param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$StartWhenAvailable, $MultipleInstances, $ExecutionTimeLimit)
-    Assert-True ($ExecutionTimeLimit.TotalMinutes -eq 6 -and $MultipleInstances -eq 'IgnoreNew') 'Task limits were not set.'
-    [pscustomobject]@{ ExecutionTimeLimit = 'PT6M'; MultipleInstances = 'IgnoreNew' }
-}
-function New-ScheduledTaskPrincipal { [CmdletBinding()]param($UserId, $RunLevel, $LogonType); [pscustomobject]@{ UserId = $UserId; RunLevel = $RunLevel } }
-function New-ScheduledTaskTrigger { [CmdletBinding()]param([switch]$AtLogOn, $User); [pscustomobject]@{ UserId = $User } }
-function Set-ScheduledTask {
-    [CmdletBinding()]param($TaskName, $TaskPath, $Action, $Settings, $Principal)
-    $script:taskState.Actions = @($Action); $script:taskState.Settings = $Settings; $script:taskState.Principal = $Principal
-    if ($script:failure -eq 'Task') { Write-Error 'Simulated task registration failure' }
-}
+function Export-ScheduledTask { [CmdletBinding()]param($TaskName, $TaskPath); $script:registeredXml }
+function Disable-ScheduledTask { [CmdletBinding()]param($TaskName, $TaskPath); $script:taskState.State = 'Disabled' }
 function Enable-ScheduledTask { [CmdletBinding()]param($TaskName, $TaskPath); $script:taskState.State = 'Ready' }
 function Register-ScheduledTask {
     [CmdletBinding()]param($TaskName, $TaskPath, $Xml, [switch]$Force, $Description, $Action, $Trigger, $Principal, $Settings)
     if ($script:failure -eq 'Denied') { Write-Error 'Access is denied.'; return }
-    if ($Xml -eq '<Task>previous definition</Task>') { $script:taskState = $script:originalTask | ConvertTo-Json -Depth 8 | ConvertFrom-Json; return }
+    if ($script:failure -eq 'Scheduler') { Write-Error 'Scheduler service unavailable.'; return }
+    $script:registeredXml = $Xml
+    if ($Xml.Trim() -eq $script:originalXml.Trim()) { $script:taskState = $script:originalTask | ConvertTo-Json -Depth 8 | ConvertFrom-Json; return }
     if ($Xml) {
         [xml]$definition = $Xml
+        if ($script:failure -eq 'Trigger') {
+            $script:registeredXml = $Xml.Replace('SessionUnlock', 'SessionLock')
+        }
         $script:taskState = [pscustomobject]@{
             TaskName = $TaskName
             Actions = @([pscustomobject]@{ Execute = $definition.Task.Actions.Exec.Command; Arguments = $definition.Task.Actions.Exec.Arguments })
@@ -250,23 +308,29 @@ function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)]param(
 function Copy-Item {
     [CmdletBinding()]param($LiteralPath, $Destination, [switch]$Force)
     if ($script:failure -eq 'Copy' -and $LiteralPath -eq $SourceScript) { Write-Error 'Simulated staged copy failure'; return }
+    if ($script:failure -eq 'NewConfig' -and $LiteralPath -eq $SourceScript) {
+        'Created during setup' | Set-Content -LiteralPath $script:configFile
+    }
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force -ErrorAction Stop
 }
 function Reset-Deployment {
     $script:failure = ''
-    $script:caseDir = Join-Path $script:testRoot ([guid]::NewGuid().ToString('N'))
+    $script:caseDir = Join-Path $script:testRoot ([guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $script:caseDir | Out-Null
     $script:destination = Join-Path $script:caseDir 'FixAudio.ps1'
     $script:configFile = Join-Path $script:caseDir 'FixAudio.config.json'
     "`$SetCommunications = `$true`r`n`$LaunchSpatialApp = `$true" | Set-Content -LiteralPath $script:destination
     $script:oldHash = (Get-FileHash -LiteralPath $script:destination).Hash
     $script:taskState = [pscustomobject]@{
-        TaskName = 'FixAudio'; State = 'Ready'
+        TaskName = $TaskName; State = 'Ready'
         Actions = @([pscustomobject]@{ Execute = 'powershell.exe'; Arguments = "-File `"$script:destination`"" })
         Principal = [pscustomobject]@{ UserId = $script:userSid; RunLevel = 'Highest' }
         Settings = [pscustomobject]@{ ExecutionTimeLimit = 'PT72H' }
     }
     $script:originalTask = $script:taskState | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $oldSettings = [pscustomobject]@{ SetCommunications = $true; SpatialApp = 'DTS' }
+    $script:originalXml = (New-FixAudioTaskXml $script:destination $oldSettings $true $script:userSid).Replace('PT6M', 'PT72H')
+    $script:registeredXml = $script:originalXml
 }
 
 try {
@@ -286,11 +350,42 @@ try {
         $config = Get-Content -LiteralPath $script:configFile -Raw | ConvertFrom-Json
         Assert-True (-not $config.SetCommunications -and $config.SpatialApp -eq 'Dolby') 'Existing preferences were overwritten.'
     }
+    Test-Case 'Saving options from an older setup cannot silently downgrade the login script' {
+        Reset-Deployment
+        '$ScriptVersion = ''88.0.0''' | Set-Content -LiteralPath $script:destination
+        $request = [pscustomobject]@{ Settings = Get-InstallSettings $script:destination }
+        Assert-Throws { Invoke-ControlOperation 'Options' -Request $request } '*Installed version is newer*'
+        Assert-True (-not (Test-Path -LiteralPath $script:configFile)) 'A rejected options save changed the installation.'
+    }
     Test-Case 'Failed staged copying leaves the installation and task untouched' {
         Reset-Deployment; $script:failure = 'Copy'
         Assert-Throws { Publish-FixAudio -Destination $script:destination } '*Simulated staged copy failure*'
         Assert-True ((Get-FileHash -LiteralPath $script:destination).Hash -eq $script:oldHash) 'Original script changed after copy failure.'
         Assert-True ($script:taskState.Settings.ExecutionTimeLimit -eq 'PT72H') 'Task changed after copy failure.'
+    }
+    Test-Case 'Rollback preserves a file created by another writer during staging' {
+        Reset-Deployment; $script:failure = 'NewConfig'
+        Assert-Throws { Publish-FixAudio -Destination $script:destination } '*Previous installation restored*'
+        Assert-True ((Get-Content -LiteralPath $script:configFile) -eq 'Created during setup') 'Rollback removed another writer''s file.'
+        Assert-True ((Get-FileHash -LiteralPath $script:destination).Hash -eq $script:oldHash) 'The staged script was left installed.'
+    }
+    Test-Case 'Setup holds an exclusive lock through changes and releases it on failure' {
+        # A second runspace has a different thread, so the mutex cannot be re-entered.
+        $name = 'Local\FixAudio-test-' + [guid]::NewGuid().ToString('N')
+        $other = [PowerShell]::Create()
+        try {
+            $null = $other.AddScript({
+                param($path, $name)
+                . $path
+                $lock = Enter-FixAudioLock $name
+                try { 'acquired' } finally { $lock.ReleaseMutex(); $lock.Dispose() }
+            }).AddArgument($setupPath).AddArgument($name)
+            $held = Enter-FixAudioLock $name
+            try { Assert-Throws { $other.Invoke() } '*FixAudio is running*' }
+            finally { $held.ReleaseMutex(); $held.Dispose() }
+            Assert-True ($other.Invoke()[0] -eq 'acquired') 'Second worker could not acquire a released mutex.'
+        }
+        finally { $other.Dispose() }
     }
     Test-Case 'Task failure rolls back the script, preferences, and task definition' {
         Reset-Deployment
@@ -319,6 +414,56 @@ try {
         Assert-True ($script:taskState.Settings.ExecutionTimeLimit -eq 'PT72H') 'The task changed without permission.'
         Assert-Throws { Uninstall-FixAudio } '*administrator rights*nothing was changed*'
         Assert-True ((Test-Path -LiteralPath $script:destination) -and $null -ne $script:taskState) 'Uninstall removed files without permission to remove the task.'
+    }
+    Test-Case 'A protected matching task is reused, but a changed trigger still needs permission' {
+        Reset-Deployment
+        $first = Invoke-ControlOperation 'Update'
+        Assert-True $first.TaskUpdated 'The original task was not upgraded.'
+        $script:failure = 'Denied'
+        $script:taskState.State = 'Disabled'
+        $script:registeredXml = $script:registeredXml.Replace('<Enabled>true</Enabled><ExecutionTimeLimit>', '<Enabled>false</Enabled><ExecutionTimeLimit>')
+        $existingXml = $script:registeredXml
+        '# old runtime' | Set-Content -LiteralPath $script:destination
+        $result = Invoke-ControlOperation 'Update'
+        Assert-True (-not $result.TaskUpdated -and $script:registeredXml -ceq $existingXml -and $script:taskState.State -eq 'Disabled') 'An unchanged protected task was rewritten or enabled.'
+        Assert-True ((Get-FileHash -LiteralPath $script:destination).Hash -eq (Get-FileHash -LiteralPath $SourceScript).Hash) 'Protected task prevented a script-only update.'
+        $settings = Get-InstallSettings $script:destination
+        $settings.RepairOnResume = $true
+        Assert-Throws { Invoke-ControlOperation 'Options' -Request ([pscustomobject]@{ Settings = $settings }) } '*administrator rights*'
+        Assert-True (-not (Get-InstallSettings $script:destination).RepairOnResume) 'Saved options no longer match the protected task.'
+    }
+    Test-Case 'Scheduler failures do not request administrator rights' {
+        Reset-Deployment; $script:failure = 'Scheduler'
+        Assert-Throws { Invoke-ControlOperation 'Update' } 'Scheduler service unavailable.'
+        Assert-True (@(Get-FixAudioBackups $script:destination).Count -eq 0) 'Scheduler failure created a backup.'
+    }
+    Test-Case 'A failed trigger readback rolls back changes and releases the setup lock' {
+        Reset-Deployment; $script:failure = 'Trigger'
+        $settings = Get-InstallSettings $script:destination
+        $settings.RepairOnUnlock = $true
+        $settings.RepairOnResume = $true
+        $request = [pscustomobject]@{ Settings = $settings }
+        Assert-Throws { Invoke-ControlOperation 'Options' -Request $request } '*Unlock trigger*'
+        Assert-True ((Get-FileHash -LiteralPath $script:destination).Hash -eq $script:oldHash) 'Trigger mismatch left a changed installation.'
+        Assert-True ($script:registeredXml -eq $script:originalXml) 'Original triggers were not restored.'
+        $script:failure = ''
+        Invoke-ControlOperation 'Options' -Request $request | Out-Null
+        Assert-True ($script:registeredXml -like '*SessionUnlock*Kernel-Power*') 'The corrected options were not applied.'
+    }
+    Test-Case 'Setup refuses unrelated filenames and task actions before making changes' {
+        Reset-Deployment
+        $other = Join-Path $script:caseDir 'notes.txt'
+        'Preserve this file' | Set-Content -LiteralPath $other
+        $script:taskState = $null
+        Assert-Throws { Invoke-ControlOperation 'Install' $other } '*FixAudio.ps1*'
+        Assert-True ((Get-Content -LiteralPath $other) -eq 'Preserve this file') 'An unrelated destination was replaced.'
+        $script:taskState = $script:originalTask
+        $script:taskState.Actions[0].Execute = Join-Path $script:caseDir 'powershell.exe'
+        Assert-Throws { Invoke-ControlOperation 'Pause' } '*unexpected action*'
+        Assert-True ($script:taskState.State -eq 'Ready') 'An unrelated task was paused.'
+        $script:taskState.Actions[0].Execute = 'powershell.exe'
+        $script:taskState.Actions[0].Arguments = '-Command test ' + $script:taskState.Actions[0].Arguments
+        Assert-Throws { Invoke-ControlOperation 'Update' } '*unexpected action*'
     }
     Test-Case 'Invalid settings and dependency failures stop before deployment' {
         Reset-Deployment
@@ -349,6 +494,10 @@ try {
         Save-RunResult -ExitCode 0 -StartedUtc ([DateTime]::UtcNow)
         Assert-True (Test-RecoveryCooldown) 'A recent successful automatic repair was not throttled.'
         $state = Get-Content -LiteralPath $RunStatePath -Raw | ConvertFrom-Json
+        $state.Automatic = 'false'
+        $state | ConvertTo-Json | Set-Content -LiteralPath $RunStatePath
+        Assert-True (-not (Test-RecoveryCooldown)) 'Malformed run state blocked recovery.'
+        $state.Automatic = $true
         $state.CompletedUtc = [DateTime]::UtcNow.AddMinutes(-5).ToString('o')
         $state | ConvertTo-Json | Set-Content -LiteralPath $RunStatePath
         Assert-True (-not (Test-RecoveryCooldown)) 'An old run still blocked recovery.'
@@ -410,7 +559,7 @@ try {
         Reset-Deployment
         $backups = @()
         foreach ($i in 0..4) {
-            $backup = Save-InstallationSnapshot $script:destination ''
+            $backup = Save-InstallationSnapshot $script:destination $script:originalXml
             (Get-Item -LiteralPath $backup).CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-$i)
             $backups += $backup
         }
@@ -420,6 +569,28 @@ try {
         'Personal file' | Set-Content -LiteralPath (Join-Path $backups[2] 'keep-me.txt')
         Remove-OldFixAudioBackups $script:destination -Keep 1
         Assert-True (Test-Path -LiteralPath (Join-Path $backups[2] 'keep-me.txt')) 'Cleanup removed an unexpected user file.'
+    }
+    Test-Case 'Incomplete and damaged backups cannot displace a valid restore point' {
+        Reset-Deployment
+        $valid = Save-InstallationSnapshot $script:destination $script:originalXml
+        (Get-Item -LiteralPath $valid).CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-10)
+        $missingTask = Save-InstallationSnapshot $script:destination ''
+        $damaged = Save-InstallationSnapshot $script:destination $script:originalXml
+        '# changed' | Add-Content -LiteralPath (Join-Path $damaged 'FixAudio.ps1')
+        Remove-Item -LiteralPath $script:destination
+        '{"SetCommunications":true,"SpatialApp":"DTS"}' | Set-Content -LiteralPath $script:configFile
+        $noScript = Save-InstallationSnapshot $script:destination $script:originalXml
+        Remove-OldFixAudioBackups $script:destination -Keep 1
+        Assert-True (Test-Path -LiteralPath (Join-Path $noScript 'FixAudio.config.json')) 'Cleanup discarded the only saved options.'
+        Assert-True (Test-Path -LiteralPath (Join-Path $missingTask 'FixAudio.ps1')) 'An incomplete backup was deleted.'
+        Assert-True (Test-Path -LiteralPath $valid) 'An invalid snapshot displaced the last valid backup.'
+        Assert-True (Test-Path -LiteralPath $damaged) 'A modified snapshot was deleted.'
+    }
+    Test-Case 'Restore rejects an elevated task before changing files' {
+        Reset-Deployment
+        $backup = Save-InstallationSnapshot $script:destination ($script:originalXml.Replace('LeastPrivilege', 'HighestAvailable'))
+        Assert-Throws { Restore-FixAudioBackup $backup } '*without elevation*'
+        Assert-True (@(Get-FixAudioBackups $script:destination).Count -eq 1) 'An invalid restore attempt created a backup.'
     }
     Test-Case 'Uninstall removes only the managed files and task' {
         Reset-Deployment
@@ -451,6 +622,33 @@ try {
         $snapshot = Get-ControlSnapshot
         $provider = @($snapshot.Checks | Where-Object { $_.Name -eq 'Spatial app' })[0]
         Assert-True ($provider.State -eq 'Attention') 'A missing selected provider was reported as available.'
+    }
+    Test-Case 'Dashboard verifies defaults by ID, even when the names match' {
+        Reset-Deployment; Reset-Audio
+        $script:playbackID = 'other-cable'
+        $script:commsID = 'other-cable'
+        $defaults = (Get-ControlSnapshot).Checks | Where-Object { $_.Name -eq 'Windows defaults' }
+        Assert-True ($defaults.State -eq 'Attention') 'A different device with the same name passed the dashboard checks.'
+    }
+    Test-Case 'A failed scheduler query is distinct from a missing installation' {
+        Reset-Deployment; Reset-Audio
+        function Get-ScheduledTask { [CmdletBinding()]param($TaskPath); throw 'Task inspection failed.' }
+        $snapshot = Get-ControlSnapshot
+        Assert-True ($snapshot.TaskState -eq 'Unavailable' -and $snapshot.Checks[0].State -eq 'Attention') 'The dashboard incorrectly recommended a fresh install.'
+    }
+    Test-Case 'Unused communication and Store queries cannot mask a valid route' {
+        Reset-Deployment; Reset-Audio
+        '{"SetCommunications":false,"SpatialApp":"None"}' | Set-Content -LiteralPath $script:configFile
+        function Get-AppxPackage { [CmdletBinding()]param($Name); throw 'Store query unavailable.' }
+        function Get-AudioDevice {
+            [CmdletBinding()]param([switch]$List, [switch]$Playback, [switch]$PlaybackCommunication)
+            if ($List) { return $script:devices }
+            if ($Playback) { return $script:devices[0] }
+            throw 'Voice query unavailable.'
+        }
+        $snapshot = Get-ControlSnapshot
+        $checks = @($snapshot.Checks | Where-Object { $_.Name -ne 'Automatic repair' -and $_.State -eq 'Pass' })
+        Assert-True ($checks.Count -eq 6) 'An unused audio option caused a false failure.'
     }
     Test-Case 'A fresh installation does not create an empty backup folder' {
         Reset-Deployment

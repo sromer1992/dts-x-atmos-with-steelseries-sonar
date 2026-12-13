@@ -4,13 +4,7 @@ $ErrorActionPreference = 'Stop'
 $packageRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $packageRoot 'Setup.ps1')
 . (Join-Path $packageRoot 'FixAudio.UI.ps1')
-$script:ui = @{
-    Job = $null; Snapshot = $null; NextRefresh = [DateTime]::UtcNow.AddYears(1)
-    Footer = New-Object Windows.Forms.Label
-    Progress = New-Object Windows.Forms.ProgressBar
-    ActionButtons = @((New-Object Windows.Forms.Button))
-}
-function Set-UiSnapshot { param($Snapshot); $script:ui.Snapshot = $Snapshot }
+$form = New-FixAudioWindow
 $passed = 0
 try {
     if (Test-UiSnapshotReady 'Refresh first.') { throw 'Null-snapshot guard allowed action before snapshot loaded.' }
@@ -18,7 +12,8 @@ try {
     Write-Host 'PASS: Null-snapshot guard blocks actions until status is loaded.'
     $passed++
 
-    Start-UiOperation 'Snapshot'
+    if ($script:ui.Install.Enabled -or $script:ui.Pause.Enabled) { throw 'Actions are enabled before status is loaded.' }
+    Start-UiOperation 'Snapshot' -CompletionMessage 'Setup completed.'
     if (-not $script:ui.Job) { throw "Worker did not start: $($script:ui.Footer.Text)" }
     $jobDirectory = $script:ui.Job.Directory
     Write-Host "Snapshot worker started (PID $($script:ui.Job.Process.Id))."
@@ -35,7 +30,45 @@ try {
     if (-not $script:ui.Snapshot -or -not $script:ui.Snapshot.Checks) { throw "Snapshot worker failed: $($script:ui.Footer.Text)" }
     if (-not $script:ui.ActionButtons[0].Enabled -or (Test-Path -LiteralPath $jobDirectory)) { throw 'Busy state or job-file cleanup failed.' }
     if (-not (Test-UiSnapshotReady)) { throw 'Null-snapshot guard rejected a loaded snapshot.' }
+    if ($script:ui.Footer.Text -ne 'Setup completed.') { throw 'Status refresh lost the completion message.' }
+    if ($script:ui.Checks.Items.Count -ne $script:ui.Snapshot.Checks.Count -or
+        -not $script:ui.Voice.Text.StartsWith($script:ui.Snapshot.Communications)) { throw 'Dashboard did not render the live checks and voice device.' }
     Write-Host 'PASS: Background Snapshot worker returns data and restores responsive UI state.'
+    $passed++
+
+    $status = $script:ui.Snapshot
+    $status.InstalledScript = ''
+    $status.TaskState = 'Unavailable'
+    Update-UiAvailability
+    if ($script:ui.Install.Enabled -or $script:ui.Pause.Enabled) { throw 'Unavailable task status enabled installation.' }
+    $status.TaskState = 'Not installed'
+    Update-UiAvailability
+    if (-not $script:ui.Install.Enabled -or $script:ui.Pause.Enabled) { throw 'Wrong actions for a first install.' }
+    $status.InstalledScript = 'C:\Example\FixAudio.ps1'
+    $status.TaskState = 'Disabled'
+    $status.Settings.SpatialApp = 'dolby'
+    Set-UiSnapshot $status
+    Update-UiAvailability
+    if (-not $script:ui.Pause.Enabled -or $script:ui.Pause.Text -ne 'Resume automatic' -or
+        $script:ui.Provider.SelectedItem -ne 'Dolby') { throw 'Paused task or saved provider was displayed incorrectly.' }
+    $script:ui.Provider.SelectedItem = 'None'
+    Set-UiSnapshot $status
+    if (-not $script:ui.OptionsDirty -or $script:ui.Provider.SelectedItem -ne 'None') { throw 'Status refresh discarded pending edits.' }
+    Write-Host 'PASS: Actual dashboard controls follow task availability and preserve unsaved edits.'
+    $passed++
+
+    foreach ($operation in @('Install','Update','Options','Restore','Uninstall','Driver','Repair')) {
+        $script:ui.Job = @{ Operation = $operation }
+        try {
+            Update-UiAvailability
+            $closing = New-Object ComponentModel.CancelEventArgs
+            Request-UiClose $closing
+            if (-not $closing.Cancel -or -not $script:ui.Job -or $script:ui.Provider.Enabled) { throw "Closing or editing could interrupt $operation." }
+        }
+        finally { $script:ui.Job = $null }
+    }
+    Update-UiAvailability
+    Write-Host 'PASS: Closing waits for active operations and option edits cannot race a save.'
     $passed++
 
     $timeoutDirectory = Join-Path $env:TEMP ('.FixAudio-ui-timeout-' + [guid]::NewGuid().ToString('N'))
@@ -83,7 +116,7 @@ finally {
         Stop-UiWorkerProcess $script:ui.Job.Process
         Complete-UiOperation
     }
-    $script:ui.Footer.Dispose(); $script:ui.Progress.Dispose(); $script:ui.ActionButtons[0].Dispose()
+    $form.Dispose()
 }
 Write-Host "$passed UI/worker checks passed."
 # The identity check deliberately leaves a worker exit code of 1; CI ends a step with that code.

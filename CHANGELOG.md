@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.2 - 2026-12-14
+
+- Wait for a unique CABLE Input, CABLE Output and Sonar Gaming endpoint before switching defaults.
+  Recheck device IDs during recovery and final verification so reconnects and duplicate devices are handled correctly.
+- Retry temporary device and log failures. Only a successful automatic run starts the two-minute cooldown.
+  Optional resume recovery also listens for Kernel-Power event 507.
+- Recheck the spatial app after a delayed repair. Preserve open windows, and restrict close retries to the
+  window detected after launch.
+- Prevent simultaneous setup and repair operations. Verify task triggers after installation, reject unexpected
+  destinations and task actions, and prevent an older package from silently downgrading the installed runtime.
+- Reuse a correctly configured login task during updates. This avoids requesting administrator access to
+  rewrite an unchanged task. Task changes still require write access.
+- Preserve incomplete backups and count only validated restore points toward the three-backup limit.
+  Rollback restores only files that setup changed.
+- Show actual voice routing, distinguish unreadable tasks from missing installations, and keep the dashboard
+  open while changes are in progress. Preserve completion messages and unsaved edits during refresh.
+- Expand Windows PowerShell regression, dashboard, and release package checks.
+
 ## 1.2.1 - 2026-11-17
 
 - Close the spatial app's window after launching it. DTS Sound Unbound and Dolby Access are UWP apps whose

@@ -1,6 +1,6 @@
 # FixAudio project history
 
-Last updated: **17 October 2026 (Australia/Sydney)**.
+Last updated **14 December 2026 (Australia/Sydney)**.
 
 This file records implementation, validation, and deployment history. See
 [CHANGELOG.md](CHANGELOG.md) for concise release notes and [README.md](README.md)
@@ -8,7 +8,7 @@ for usage instructions.
 
 ## Current project state
 
-- Local package and installed runtime version: **1.2.0**.
+- Local package and installed runtime version: **1.2.2**.
 - Tracked repository: `<repo>`.
 - The parent workspace directory is not the Git repository.
 - Configured remote: https://github.com/sromer1992/dts-x-atmos-with-steelseries-sonar.git.
@@ -19,11 +19,10 @@ for usage instructions.
 - Completed repair metadata: `%LOCALAPPDATA%\FixAudio\last-run.json`.
 - Dashboard entry point: `Setup.bat` in the repository/package folder.
 
-The repository and live script were rechecked when this history was written
-and are byte-for-byte identical. Their SHA256 is:
+The repository and live script matched on 14 December 2026. Their SHA256 was
 
 ```text
-D67D7CBDF3B8F9E06DCCAE41AE8D3D8D1B4F98B767FE6C6F528347457C5CCBD1
+F250ED53AB0FF13C3992212572EC0E5336D0B0DBB65EECA83853F63DECC0C620
 ```
 
 The installed preferences remain:
@@ -40,6 +39,60 @@ The installed preferences remain:
 These preserve the user's existing DTS and communications choices. Unlock
 and resume recovery are available as opt-in settings and were not enabled
 on this installation. Current audio routing was preserved during deployment.
+
+## 14 December 2026 — version 1.2.2
+
+The installed script matched the November build before this review. The
+December repository changes still carried the same 1.2.1 version number.
+The patch version now distinguishes the updated runtime from both copies.
+
+- Require a unique CABLE Input, CABLE Output and Sonar Gaming before changing
+  defaults. Refresh the device list during recovery and final verification.
+- Verify the actual playback and voice device IDs on the dashboard. Preserve
+  existing spatial app windows and retry only the detected launch window.
+- Serialize repair and maintenance, verify registered triggers and roll back
+  only changed files. Protect partial backups and count only validated
+  snapshots toward retention. Block accidental downgrades during options saves.
+- Keep the dashboard open during changes, show the actual voice device and
+  distinguish an inaccessible task from a first install.
+- The original update preflight stopped at a protected task before touching
+  installed files. Setup now reuses a matching task and verifies it again
+  after updating. The existing login-only task remains Ready and limited.
+  Its description still identifies 1.2.1, the version that registered it.
+- The previous script, configuration and task were backed up in
+  `%USERPROFILE%\Documents\.FixAudio-backup-20261214-005614-4530fe`.
+  The restore checks and previous script hash passed. The installed settings
+  file retained its original hash.
+
+Windows PowerShell 5.1 ran 55 regression cases and seven dashboard/worker
+checks successfully. The installed `-CheckOnly` run reported zero required
+failures. All seven dashboard checks passed. Task Scheduler accepted the
+optional trigger XML in validation mode. No live audio switch, listening
+test, spatial app launch, or actual wake/unlock cycle was performed.
+
+The local `dist\FixAudio-1.2.2.zip` archive matched its SHA256 sidecar.
+All 13 packaged files matched both the manifest and source files. The
+extracted package passed the regression suite. Isolated build checks also
+confirmed that a bad configuration or locked checksum file preserved the
+previous package. The ZIP SHA256 was
+
+```text
+0E58BCA59425891347EA4A8F2AB17384226DE2D6CC59B17DDCEA2603D2E99FD2
+```
+
+## 12 December 2026 — recovery and packaging
+
+Commit `850bc68` added retry handling, more accurate automatic cooldowns,
+an additional wake event, spatial app recovery after a delayed default
+change, worker cleanup, package checks and removal of machine-specific paths
+from this history. Those changes reached the login copy with 1.2.2.
+
+## 17 November 2026 — version 1.2.1
+
+Commit `ac101ad` added graceful spatial window closing and a task write
+preflight for protected installations. Commit `7b5d9dd` fixed the UI test
+exit code in CI. The pre-update backup for this installation was
+`%USERPROFILE%\Documents\.FixAudio-backup-20261117-223834-602833`.
 
 ## 17 October 2026 — version 1.2.0
 
@@ -146,9 +199,6 @@ GitHub CI run, push, or release publication was performed as part of this work.
 | 9 October 2026 | `d5bb487` | Add Dolby Access support, communications toggle, and early exit when CABLE is missing. |
 | 8 July 2026 | `414401e` | Initial Sonar/VB-CABLE/spatial-sound setup wizard. |
 
-At the time of this entry, `0f2e645` is still the latest local commit. The
-1.1.0/1.2.0 changes and this history file remain uncommitted in the working tree.
-
 ## Verification boundaries and continuation notes
 
 - Device/default checks do not prove the Listen destination, actual headset
@@ -165,5 +215,5 @@ At the time of this entry, `0f2e645` is still the latest local commit. The
   a historical troubleshooting tool; the runtime does not depend on it.
 - The old `%APPDATA%\FixAudio-setup-state.txt` manual-step marker was absent
   during the initial review. The current dashboard does not rely on that marker.
-- Keep future code changes in the tracked setup folder and use Install / update
+- Keep future code changes in the tracked setup folder and use Update
   to deploy them. Verify repo/live hashes instead of hand-editing both copies.

@@ -24,7 +24,8 @@ spatial format available on CABLE Input.
 1. Extract the entire release ZIP or clone the repository. Keep its files together.
 2. Double-click **Setup.bat** to open the dashboard.
 3. Use **Setup guide** to install missing prerequisites and configure the cable route.
-4. Choose **Audio options**, then **Install / update** on Overview.
+4. Choose **Audio options**, then select **Install** on Overview. For an existing
+   installation, select **Update** to keep saved settings or **Save options** to apply edits.
 5. Use **Repair now** when you want FixAudio to apply and watch your defaults.
 
 The dashboard runs as your user. Driver installation and operations on older
@@ -33,7 +34,7 @@ elevation uses a different Windows account, the worker stops before making
 changes. Install the driver separately with an administrator if necessary,
 then return to the dashboard as the intended audio user.
 
-The driver action downloads VB-CABLE Pack45 into a unique temporary folder,
+On x64 Windows the driver action downloads VB-CABLE Pack45 into a unique temporary folder,
 checks its pinned SHA256 and expected publisher signature, then opens its
 installer. A changed archive is rejected; use the official
 [VB-Audio website](https://vb-audio.com/Cable/) or an updated FixAudio release.
@@ -43,8 +44,9 @@ FixAudio does not install the driver during an ordinary script update.
 
 - **Overview:** current playback, voice routing, endpoint availability, selected
   spatial app availability, task checks, and last scheduled/recorded repair result.
-- **Repair now:** applies your requested defaults, opens the selected spatial app
-  once after a successful repair, and watches for delayed default changes.
+- **Repair now** waits for the required devices, applies your requested defaults
+  and opens the selected spatial app. During the two-minute watch it can reopen
+  the app once after reclaiming a changed default.
 - **Pause / resume automatic:** disables or enables the task. A current repair
   finishes normally. Manual repair remains available while automatic runs are paused.
 - **Audio options:** choose DTS/Dolby/Auto/None, communications routing, and
@@ -58,8 +60,8 @@ FixAudio does not install the driver during an ordinary script update.
   Nothing is uploaded or sent automatically; review the report before sharing it.
 
 Downloads, setup, status inspection, and repairs run in separate workers so
-the window stays responsive. The dashboard is optional; the login task works
-when it is closed. There is no permanently running FixAudio service or tray app.
+the window stays responsive. Wait for changes to finish before closing the
+dashboard. The login task works with the dashboard closed.
 
 ## Audio and recovery options
 
@@ -88,19 +90,21 @@ never force-kills a spatial app.
 
 Unlock and resume recovery are off by default. If enabled, the task reclaims
 your configured defaults after that event. Resume listens for Windows'
-Power-Troubleshooter event 1; some systems/sleep modes may not emit this event.
-Use Pause when choosing another output intentionally. Automatic runs have a
-two-minute cooldown; manual repair bypasses it. A per-user mutex prevents
-overlapping repairs, including directly launched copies.
+Power-Troubleshooter event 1 and Kernel-Power event 507. Some sleep modes may
+emit neither. Use Pause when choosing another output intentionally. A successful
+automatic repair starts a two-minute cooldown. Manual repairs bypass it. Setup
+and repair share a lock to prevent changes during an active operation.
 
 ## Installation and updates
 
 Setup installs/validates **AudioDeviceCmdlets 3.1.0.2** for your user. Login
 never downloads dependencies. A missing module is reported as a failure;
-run Install / update to repair it.
+select **Install** or **Update** to repair it.
 
 Updates discover the existing task's script path, preserve saved options and
-paused state, stage the files, and verify the installed hash and task settings.
+paused state, stage the files, and verify the installed hash and task triggers.
+Saving options also installs the package runtime. Use the current package to
+avoid a version mismatch. Setup rejects an update from an older version.
 They restore previous files and the task if deployment fails. Legacy inline
 communications and app preferences are migrated. New recovery options remain
 off during migration. Setup, updates, restore, and uninstall do not change
@@ -115,15 +119,21 @@ Headless update:
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Setup.ps1 -UpdateInstalled
 ```
 
-Run as the task owner, with administrator rights if required by an older task.
+Run as the task owner. Setup reuses a matching login task, so its description
+may still show the version that originally registered it. Check the installed
+version on Overview. Changing a protected task may require administrator rights.
 Wait for any active repair to finish before maintenance.
 
 ## Verification and troubleshooting
 
-FixAudio waits for audio endpoints rather than the GG frontend process. It
-checks requested defaults by endpoint ID and requires CABLE Output and Sonar
-Gaming to be present and enabled. Exit 0 means these checks passed; exit 1 means
-a required check or operation failed.
+FixAudio waits up to two minutes for a single enabled CABLE Input, CABLE Output
+and Sonar Gaming endpoint. If any is missing or ambiguous, it leaves the current
+defaults alone. It checks the device list again on each watch pass and verifies
+the requested defaults by endpoint ID.
+
+Exit 0 means verification passed or an automatic run skipped a duplicate
+trigger. Exit 1 signals a failed operation or required check. A manual repair
+returns 2 if another operation holds the lock.
 
 **Listen destination, headset output, spatial format, and audible end-to-end
 processing remain manual checks.** A chime proves audible playback, not the
@@ -149,15 +159,17 @@ and preferences. CheckOnly does not overwrite the last repair outcome.
 
 Each deployment backs up existing files and the task into a dated
 `.FixAudio-backup-*` folder beside the installed script. New backups include
-checksums. The newest three restorable backups are retained; unexpected files
-or links prevent automatic deletion of that backup directory.
+checksums. Cleanup retains the newest three validated restore points. It skips
+incomplete or modified snapshots and folders containing unexpected files or links.
 
 Select a backup in **History & logs > Restore selected** to restore its script,
 options, and task. The current installation is backed up first. Legacy backups
-without checksum manifests receive syntax/task checks and are labeled Legacy.
+without checksum manifests receive syntax and task checks. Restore requires
+the same script location, the current user and an interactive, non-elevated task.
+An older elevated task backup remains on disk for manual recovery.
 
-**Uninstall FixAudio** removes only its scheduled task, installed script, and
-installed JSON options. It retains drivers, spatial apps, logs, backups, and
+**Uninstall FixAudio** removes its scheduled task, installed script, JSON
+options and last repair status. It retains drivers, spatial apps, logs, backups, and
 current Windows audio routing. It never deletes the installation's parent
 folder. To restore after uninstalling, reinstall to the same folder first,
 then select the saved backup.
