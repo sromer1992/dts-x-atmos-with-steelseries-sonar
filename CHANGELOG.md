@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Redesign the dashboard in the Windows 11 Settings style: a left navigation rail, a status panel with
+  Repair now, settings tiles for every option, numbered setup steps, and a Remove section for uninstalling.
+  Every existing action and check is kept.
+
 ## 1.2.2 - 2026-12-14
 
 - Wait for a unique CABLE Input, CABLE Output and Sonar Gaming endpoint before switching defaults.
