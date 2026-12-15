@@ -351,8 +351,9 @@ function Invoke-ControlOperation {
             if (-not $task) { throw 'Install FixAudio first.' }
             if ((Get-TaskOwnerSid $task) -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'This task belongs to another user.' }
             $scriptPath = Get-TaskScriptPath $task
-            $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptPath + '"'
-            $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $args -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+            # $args is an automatic variable in PowerShell; use a distinct name.
+            $repairArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptPath + '"'
+            $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $repairArguments -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
             if ($process.ExitCode -ne 0) { throw 'Repair finished with failed checks. See the log and Setup guide.' }
             return [pscustomobject]@{ Message = 'Device repair completed. Check your headset and Windows spatial format to confirm the full route.' }
         }

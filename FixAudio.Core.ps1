@@ -1,57 +1,19 @@
-# ============================================================================
-# FixAudio Setup Wizard
-# ============================================================================
-# Guided installer for the Sonar + VB-CABLE + DTS/Dolby spatial sound setup.
-# Run via Setup.bat (needs administrator rights for driver + scheduled task).
-# ============================================================================
-
 #requires -Version 5.1
+# Install, update and task helpers shared by Setup.ps1 and the dashboard.
+# Dot-sourcing this file performs no operations.
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SetupDir          = $PSScriptRoot
-$SourceScript      = Join-Path $SetupDir "FixAudio.ps1"
-$DefaultInstallDir = Join-Path $env:USERPROFILE "FixAudio"
-$TaskName          = "FixAudio"
+$SourceScript       = Join-Path $PSScriptRoot 'FixAudio.ps1'
+$DefaultInstallDir  = Join-Path $env:USERPROFILE 'FixAudio'
+$TaskName           = 'FixAudio'
 $AudioModuleVersion = '3.1.0.2'
-$PackageVersion = '1.2.1'
+# The runtime script is the single source of the package version.
+$PackageVersion = if ((Get-Content -LiteralPath $SourceScript -Raw -ErrorAction SilentlyContinue) -match '(?m)^\$ScriptVersion\s*=\s*''([^'']+)''') { $Matches[1] } else { 'unknown' }
 
-$script:InstallDir = $DefaultInstallDir
-$StateFile         = Join-Path $env:APPDATA "FixAudio-setup-state.txt"
-
-# ----------------------------------------------------------------------------
-# DETECTION
-# ----------------------------------------------------------------------------
 function Test-Admin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-function Test-GG {
-    if (Get-Process -Name "SteelSeriesGG" -ErrorAction SilentlyContinue) { return $true }
-    if (Test-Path "$env:ProgramFiles\SteelSeries\GG") { return $true }
-    if (Test-Path "${env:ProgramFiles(x86)}\SteelSeries\GG") { return $true }
-    return $false
-}
-
-function Test-VBCable {
-    $dev = Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue |
-           Where-Object { $_.Name -match "VB-Audio" }
-    if ($dev) { return $true }
-    return $false
-}
-
-function Get-SpatialApp {
-    $dts = Get-AppxPackage -Name '*DTSSoundUnbound*' -ErrorAction SilentlyContinue
-    $dolby = Get-AppxPackage -Name '*DolbyAccess*' -ErrorAction SilentlyContinue
-    if ($dts -and $dolby) { return 'DTS + Dolby' }
-    if ($dts) { return 'DTS Sound Unbound' }
-    if ($dolby) { return 'Dolby Access' }
-    return $null
-}
-
-function Test-ManualDone {
-    Test-Path $StateFile
 }
 
 function Get-FixAudioTask {
@@ -81,17 +43,6 @@ function Get-TaskOwnerSid {
     $owner = $Task.Principal.UserId
     if ($owner -like 'S-1-*') { return $owner }
     return (New-Object Security.Principal.NTAccount($owner)).Translate([Security.Principal.SecurityIdentifier]).Value
-}
-
-function Get-InstalledTask {
-    try {
-        $task = Get-FixAudioTask
-        if (-not $task) { return $null }
-        $path = Get-TaskScriptPath $task
-        if ($task.State -eq 'Disabled' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return '?' }
-        return $path
-    }
-    catch { return '?' }
 }
 
 function Test-Settings {

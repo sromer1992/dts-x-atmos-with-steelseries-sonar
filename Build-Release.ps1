@@ -6,7 +6,8 @@ if (-not $OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot 'dist' }
 $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'FixAudio.ps1') -Raw
 if ($source -notmatch '(?m)^\$ScriptVersion\s*=\s*''([0-9]+\.[0-9]+\.[0-9]+)''') { throw 'Cannot read the runtime version.' }
 $version = $Matches[1]
-$required = @('Setup.bat', 'Setup.ps1', 'FixAudio.ps1', 'FixAudio.Core.ps1', 'FixAudio.Management.ps1', 'FixAudio.UI.ps1', 'FixAudio.config.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'Build-Release.ps1', 'tests\Regression.Tests.ps1', 'tests\UI.Worker.Tests.ps1')
+# Only what an end user needs; tests and this builder stay in the repository.
+$required = @('Setup.bat', 'Setup.ps1', 'FixAudio.ps1', 'FixAudio.Core.ps1', 'FixAudio.Management.ps1', 'FixAudio.UI.ps1', 'FixAudio.config.json', 'README.md', 'LICENSE', 'CHANGELOG.md')
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $stage = Join-Path $output ('.FixAudio-stage-' + [guid]::NewGuid().ToString('N'))
