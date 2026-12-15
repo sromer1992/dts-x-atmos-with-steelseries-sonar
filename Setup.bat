@@ -1,4 +1,6 @@
 @echo off
+setlocal
 :: DTS X / Atmos with Sonar -- setup launcher -- double-click me!
-:: This asks for administrator permission, then opens the setup wizard.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%~dp0Setup.ps1\"'"
+:: The dashboard runs as your user; individual operations elevate if needed.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Setup.ps1"
+exit /b %errorlevel%
