@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Remove leftover code from the old checklist wizard and read the package version from `FixAudio.ps1`,
+  so there is only one version number to bump.
+- Release ZIP contains only what end users need (tests and the builder stay in the repository).
+- CI runs once per pull request instead of twice, and pushing a `v*` tag publishes the tested ZIP as a
+  GitHub release.
+- Rewrite the README around installing and using FixAudio; move technical details into collapsible sections.
+- Remove `history.md` (machine-specific notes; release notes live here).
+
 ## 1.2.1 - 2026-11-17
 
 - Close the spatial app's window after launching it. DTS Sound Unbound and Dolby Access are UWP apps whose

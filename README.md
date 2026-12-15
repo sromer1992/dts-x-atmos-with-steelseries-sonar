@@ -1,69 +1,113 @@
-# FixAudio: DTS / Atmos with SteelSeries Sonar
+# FixAudio: DTS / Dolby Atmos with SteelSeries Sonar
 
-FixAudio keeps VB-CABLE selected during Sonar startup and can open DTS Sound
-Unbound or Dolby Access. Its native Windows dashboard shows device checks,
-audio preferences, automatic repair, backups, and recent activity.
+Newer SteelSeries headsets (Arctis Nova Wireless and others) dropped DTS
+Headphone:X and Dolby Atmos in favour of SteelSeries Sonar. FixAudio lets you
+use **both**: Windows applies DTS or Atmos first, then hands the audio to Sonar,
+so you keep ChatMix and your mic settings.
 
-The intended route is:
+Originally shared as a fix on
+[r/steelseries](https://www.reddit.com/r/steelseries/comments/1pc9zci/comment/odbc02h/?context=1).
+
+## How it works
 
 ```text
-Game/app > CABLE Input (Windows spatial sound)
-         > CABLE Output (Listen to this device)
-         > SteelSeries Sonar - Gaming > headset
-Voice    > SteelSeries Sonar - Chat > headset (for separate ChatMix)
+Game / app audio > CABLE Input            (Windows applies DTS / Atmos here)
+                 > CABLE Output           ("Listen to this device")
+                 > SteelSeries Sonar - Gaming
+                 > your headset
+Voice chat       > SteelSeries Sonar - Chat > your headset
 ```
 
-Originally shared on [r/steelseries](https://www.reddit.com/r/steelseries/comments/1pc9zci/comment/odbc02h/?context=1).
+Windows spatial sound needs a stereo output, but Sonar's virtual device is
+7.1, so the Spatial sound option is greyed out while Sonar is your default.
+Routing through the free VB-Audio Virtual Cable gets around that.
 
-## Getting started
+Sonar tends to grab the default device back when it starts. FixAudio installs
+a small scheduled task that runs at login, sets CABLE Input as the default
+again, and opens your spatial sound app so Windows re-applies DTS or Atmos.
 
-You need Windows with Windows PowerShell 5.1, SteelSeries GG/Sonar, VB-Audio
-Virtual Cable, and DTS Sound Unbound or Dolby Access with the appropriate
-spatial format available on CABLE Input.
+## What you need
 
-1. Extract the entire release ZIP or clone the repository. Keep its files together.
-2. Double-click **Setup.bat** to open the dashboard.
-3. Use **Setup guide** to install missing prerequisites and configure the cable route.
-4. Choose **Audio options**, then **Install / update** on Overview.
-5. Use **Repair now** when you want FixAudio to apply and watch your defaults.
+- Windows 10 or 11
+- **SteelSeries GG** with Sonar
+- **VB-Audio Virtual Cable** (free; the dashboard can install it for you)
+- **DTS Sound Unbound** or **Dolby Access** from the Microsoft Store
+  (free trial, then a one-time purchase)
 
-The dashboard runs as your user. Driver installation and operations on older
-protected tasks ask Windows for administrator permission when needed. If
-elevation uses a different Windows account, the worker stops before making
-changes. Install the driver separately with an administrator if necessary,
-then return to the dashboard as the intended audio user.
+## Install
 
-The driver action downloads VB-CABLE Pack45 into a unique temporary folder,
-checks its pinned SHA256 and expected publisher signature, then opens its
-installer. A changed archive is rejected; use the official
-[VB-Audio website](https://vb-audio.com/Cable/) or an updated FixAudio release.
-FixAudio does not install the driver during an ordinary script update.
+1. Download the latest ZIP from
+   [Releases](https://github.com/sromer1992/dts-x-atmos-with-steelseries-sonar/releases)
+   and extract all of it (or clone this repository). Keep the files together.
+2. Double-click **Setup.bat**. The FixAudio dashboard opens.
+3. Open **Setup guide** and follow the four steps. Use **Install VB-CABLE** if
+   you don't have it yet, then reboot and open Setup.bat again.
+4. Back on **Overview**, choose **Install / update** and pick a permanent
+   folder (for example `%USERPROFILE%\FixAudio`).
+5. Press **Repair now**, then play something and listen.
 
-## Dashboard features
+The dashboard runs as your normal user and asks for administrator permission
+only when a step needs it (installing the driver, or updating a task an older
+version created with admin rights).
 
-- **Overview:** current playback, voice routing, endpoint availability, selected
-  spatial app availability, task checks, and last scheduled/recorded repair result.
-- **Repair now:** applies your requested defaults, opens the selected spatial app
-  once after a successful repair, and watches for delayed default changes.
-- **Pause / resume automatic:** disables or enables the task. A current repair
-  finishes normally. Manual repair remains available while automatic runs are paused.
-- **Audio options:** choose DTS/Dolby/Auto/None, communications routing, and
-  optional repair after unlock or resume. Unsaved edits survive status refreshes.
-- **Setup guide:** routing instructions and shortcuts to Windows, GG, Store,
-  the driver installer, and a test chime.
-- **History & logs:** backup versions, restore, recent log, a full-log shortcut,
-  diagnostic export, and scoped uninstall.
-- **Copy / export report:** includes checks, preferences, results, and recent
-  log entries. User-profile paths, username, and computer name are redacted.
-  Nothing is uploaded or sent automatically; review the report before sharing it.
+## The one-time manual setup
 
-Downloads, setup, status inspection, and repairs run in separate workers so
-the window stays responsive. The dashboard is optional; the login task works
-when it is closed. There is no permanently running FixAudio service or tray app.
+FixAudio can't change these for you, so the Setup guide walks you through them:
 
-## Audio and recovery options
+1. **Sound settings:** select *CABLE Input* and set its Spatial sound to
+   *DTS Headphone:X* or *Dolby Atmos for Headphones*.
+2. **Recording devices:** open *CABLE Output > Properties > Listen*, tick
+   *Listen to this device*, and choose *SteelSeries Sonar - Gaming*.
+3. **SteelSeries GG > Sonar:** set your headset as the output and turn Sonar's
+   own Spatial Audio **off**, so 3D processing isn't applied twice. For
+   separate ChatMix, choose *SteelSeries Sonar - Chat* in Discord or your other
+   voice app.
+4. **Test sound:** you should hear a chime in your headset.
 
-Installed preferences live beside the installed script in `FixAudio.config.json`:
+## The dashboard
+
+- **Overview:** your current playback device, voice routing, device checks and
+  the last repair. **Repair now**, **Pause automatic**, **Install / update** and
+  **Copy report** live here.
+- **Audio options:** which spatial app to open (Auto, DTS, Dolby or None),
+  whether voice audio goes through CABLE, and optional repair after unlocking
+  or waking from sleep.
+- **Setup guide:** the steps above, with shortcuts to the right Windows
+  settings, SteelSeries GG, the Store and a test chime.
+- **History & logs:** recent log entries, backups you can restore, report
+  export, and uninstall.
+
+You don't need to keep the dashboard open. The scheduled task does the work
+at login; there's no background service or tray app.
+
+## If sound stops working
+
+1. Check **SteelSeries GG > Sonar**: each channel's output should be your
+   headset (Sonar sometimes resets this).
+2. Re-check the **Listen** tab on CABLE Output (step 2 above).
+3. Press **Repair now** in the dashboard, or reboot.
+4. Still stuck? Use **Copy report** and include it when you ask for help.
+   Your username, computer name and profile paths are removed, and nothing is
+   sent anywhere automatically.
+
+FixAudio can confirm the right devices exist and are set as defaults. It
+**can't** see the Listen destination, which device Sonar outputs to, or
+whether DTS / Atmos is active, so a listening test is always the final check.
+
+## Uninstall
+
+In the dashboard, open **History & logs > Uninstall FixAudio**. This removes
+the scheduled task, the installed script and its options file. It leaves
+VB-CABLE, your spatial sound app, logs, backups and your current Windows sound
+settings alone. Afterwards, pick your headset as the Windows output again and
+uninstall VB-CABLE from Installed apps if you no longer need it.
+
+## Advanced
+
+<details>
+<summary>Options file</summary>
+
+Your choices are saved beside the installed script in `FixAudio.config.json`:
 
 ```json
 {
@@ -74,95 +118,68 @@ Installed preferences live beside the installed script in `FixAudio.config.json`
 }
 ```
 
-`SetCommunications: false` leaves communications routing alone. For separate
-Game/Chat balancing, select **SteelSeries Sonar - Chat** in your voice app.
-If true, FixAudio also sets and monitors CABLE as the communications default;
-voice apps using that default join game audio in Sonar Gaming, preventing
-separate ChatMix balancing for those apps.
+- `SetCommunications`: `false` leaves voice routing alone (best for ChatMix).
+  `true` also makes CABLE the default communications device, which mixes
+  voice apps that use that default into Sonar Gaming.
+- `SpatialApp`: `DTS`, `Dolby`, `Auto` or `None`. Auto opens the app only when
+  exactly one is installed. Opening the app doesn't select the Windows spatial
+  format for you. FixAudio closes the app's window afterwards with a normal
+  close request and never force-kills it.
+- `RepairOnUnlock` / `RepairOnResume`: also repair after unlocking Windows or
+  waking from sleep. Automatic runs have a two-minute cooldown. Resume uses
+  Windows' Power-Troubleshooter event 1, which some sleep modes don't emit.
 
-`SpatialApp` accepts **DTS**, **Dolby**, **Auto**, or **None**. Auto opens an app
-only when exactly one provider is installed; choose explicitly when both are
-installed. None skips app launching. Opening the app does not select or prove
-the Windows spatial format. FixAudio leaves an already-running app alone and
-never force-kills a spatial app.
+</details>
 
-Unlock and resume recovery are off by default. If enabled, the task reclaims
-your configured defaults after that event. Resume listens for Windows'
-Power-Troubleshooter event 1; some systems/sleep modes may not emit this event.
-Use Pause when choosing another output intentionally. Automatic runs have a
-two-minute cooldown; manual repair bypasses it. A per-user mutex prevents
-overlapping repairs, including directly launched copies.
+<details>
+<summary>What gets installed, updates and backups</summary>
 
-## Installation and updates
+- `FixAudio.ps1` and `FixAudio.config.json` in the folder you choose.
+- A scheduled task named **FixAudio** that runs as you, without admin rights,
+  at login (plus unlock / resume if enabled), with a six-minute time limit.
+- The **AudioDeviceCmdlets 3.1.0.2** PowerShell module for your user. Login
+  never downloads anything.
+- A log at `%USERPROFILE%\FixAudio.log` and the last result at
+  `%LOCALAPPDATA%\FixAudio\last-run.json`.
 
-Setup installs/validates **AudioDeviceCmdlets 3.1.0.2** for your user. Login
-never downloads dependencies. A missing module is reported as a failure;
-run Install / update to repair it.
+The VB-CABLE download is checked against a pinned SHA256 and the publisher's
+signature before it runs. If VB-Audio changes the file, FixAudio refuses it;
+use the [VB-Audio website](https://vb-audio.com/Cable/) instead.
 
-Updates discover the existing task's script path, preserve saved options and
-paused state, stage the files, and verify the installed hash and task settings.
-They restore previous files and the task if deployment fails. Legacy inline
-communications and app preferences are migrated. New recovery options remain
-off during migration. Setup, updates, restore, and uninstall do not change
-your current Windows audio routing.
+Updates keep your options and paused state, verify the installed files and
+task, and roll back if anything fails. Each update first saves a backup in a
+`.FixAudio-backup-*` folder beside the script; the newest three are kept and
+can be restored from **History & logs**.
 
-The task is named **FixAudio**, runs as your interactive user without elevation,
-ignores overlapping task starts, and has a six-minute execution limit.
-
-Headless update:
+Headless update, run as the task's owner:
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Setup.ps1 -UpdateInstalled
 ```
 
-Run as the task owner, with administrator rights if required by an older task.
-Wait for any active repair to finish before maintenance.
-
-## Verification and troubleshooting
-
-FixAudio waits for audio endpoints rather than the GG frontend process. It
-checks requested defaults by endpoint ID and requires CABLE Output and Sonar
-Gaming to be present and enabled. Exit 0 means these checks passed; exit 1 means
-a required check or operation failed.
-
-**Listen destination, headset output, spatial format, and audible end-to-end
-processing remain manual checks.** A chime proves audible playback, not the
-intended routing or spatial processing. These limits are explicit in the UI/log.
-
-Inspect installed defaults/endpoints without setting audio, waiting for startup,
-or opening a spatial app:
+Read-only check of the installed copy (changes nothing, opens no apps):
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\path\to\FixAudio.ps1" -CheckOnly
 ```
 
-If audio is missing, check CABLE Output's Listen destination, Sonar's headset
-output, and the Windows spatial format. Turn off Sonar Spatial Audio when
-Windows already applies spatial processing. The dashboard's report can help
-identify missing devices or incorrect task/configuration state.
+Exit code 0 means the device and default checks passed; 1 means one failed.
 
-Logs: `%USERPROFILE%\FixAudio.log`. Completed repair metadata:
-`%LOCALAPPDATA%\FixAudio\last-run.json`. Each run records its version, SHA256,
-and preferences. CheckOnly does not overwrite the last repair outcome.
+</details>
 
-## Restore and uninstall
+## Development
 
-Each deployment backs up existing files and the task into a dated
-`.FixAudio-backup-*` folder beside the installed script. New backups include
-checksums. The newest three restorable backups are retained; unexpected files
-or links prevent automatic deletion of that backup directory.
-
-Select a backup in **History & logs > Restore selected** to restore its script,
-options, and task. The current installation is backed up first. Legacy backups
-without checksum manifests receive syntax/task checks and are labeled Legacy.
-
-**Uninstall FixAudio** removes only its scheduled task, installed script, and
-installed JSON options. It retains drivers, spatial apps, logs, backups, and
-current Windows audio routing. It never deletes the installation's parent
-folder. To restore after uninstalling, reinstall to the same folder first,
-then select the saved backup.
-
-## Development and releases
+| File | Purpose |
+| --- | --- |
+| `Setup.bat` | Double-click entry point; opens the dashboard |
+| `Setup.ps1` | Dashboard entry point and background worker |
+| `FixAudio.ps1` | The login script that gets installed (holds the version number) |
+| `FixAudio.Core.ps1` | Install, update and task helpers |
+| `FixAudio.Management.ps1` | Backups, restore, uninstall, status and driver download |
+| `FixAudio.UI.ps1` | The WinForms dashboard |
+| `FixAudio.config.json` | Default options for new installs |
+| `Build-Release.ps1` | Builds `dist/FixAudio-<version>.zip` with checksums |
+| `tests/` | Regression and dashboard worker tests (Windows PowerShell 5.1) |
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tests\Regression.Tests.ps1
@@ -170,16 +187,12 @@ powershell.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File .\t
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Build-Release.ps1
 ```
 
-Tests simulate audio/task operations and use isolated temporary files. The
-builder produces `dist/FixAudio-<version>.zip`, a ZIP checksum, and an included
-file-hash manifest. The Windows GitHub Actions workflow runs the tests and
-uploads the package as an artifact. It does not publish a GitHub release.
-
-`Setup.ps1` is the entry point; `FixAudio.Core.ps1` and
-`FixAudio.Management.ps1` contain installation/control operations;
-`FixAudio.UI.ps1` builds the dashboard. Only the standalone runtime
-`FixAudio.ps1` and its JSON options are installed into the chosen folder.
+The tests mock audio and Task Scheduler calls, so they change nothing on your
+PC. CI runs them on Windows for every pull request and push to `master`.
+To publish a release, bump `$ScriptVersion` in `FixAudio.ps1`, add a
+`CHANGELOG.md` entry, and push a tag such as `v1.2.2`; CI attaches the
+tested ZIP to a new GitHub release.
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE)
